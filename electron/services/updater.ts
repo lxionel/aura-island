@@ -444,7 +444,7 @@ export class AppUpdater {
         fs.chmodSync(file, 0o755);
         fs.renameSync(file, liveAppImage);
         this.onBeforeQuitForInstall();
-        app.relaunch({ execPath: liveAppImage });
+        app.relaunch({ execPath: liveAppImage, args: ['--ozone-platform=x11'] });
         setTimeout(() => app.exit(0), 200);
         return true;
       }

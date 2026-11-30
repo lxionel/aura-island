@@ -31,6 +31,36 @@ import {
   type ShelfFile,
 } from '../src/shared/types';
 
+// Electron 38+ defaults to native Wayland when WAYLAND_DISPLAY is present BEFORE JS
+// appendSwitch('ozone-platform', 'x11') is read, which ignores (x, y) top-bezel placement
+// and breaks X11 ShapeInput click-through. Relaunch transparently with --ozone-platform=x11.
+if (
+  process.platform === 'linux' &&
+  process.env.WAYLAND_DISPLAY &&
+  !process.argv.some((a) => a.startsWith('--ozone-platform')) &&
+  process.env.AURA_X11_RELAUNCH !== '1'
+) {
+  const relaunchBin = process.env.APPIMAGE || process.execPath;
+  const relaunchArgs = process.env.APPIMAGE
+    ? ['--ozone-platform=x11', ...process.argv.slice(1)]
+    : ['--ozone-platform=x11', ...process.argv.slice(1)];
+  try {
+    const child = spawn(relaunchBin, relaunchArgs, {
+      env: { ...process.env, AURA_X11_RELAUNCH: '1' },
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    process.exit(0);
+  } catch {
+    // Fall through if relaunch fails
+  }
+}
+
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('enable-transparent-visuals');
+}
+
 // Allow notification chime Web Audio playback even before first click in notchWindow
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
@@ -45,10 +75,6 @@ if (!gotLock) {
       setExpandedState(!isExpanded, true);
     }
   });
-}
-
-if (process.platform === 'linux') {
-  app.commandLine.appendSwitch('enable-transparent-visuals');
 }
 
 const isDev = !app.isPackaged && !!process.env.VITE_DEV_SERVER_URL;
@@ -236,23 +262,24 @@ async function ensureKdeKwinRule(): Promise<void> {
     }
 
     const general = sections.find((s) => s.name === 'General');
-    const rulesLine = general?.lines.find((l) => /^rules\s*=/.test(l.trim()));
+    const rulesLine = general?.lines.find((l) => /^(rules|Order)\s*=/.test(l.trim()));
     const currentRuleIds = rulesLine
       ? rulesLine
-          .replace(/^rules\s*=\s*/, '')
+          .replace(/^(rules|Order)\s*=\s*/, '')
           .split(',')
           .map((x) => x.trim())
           .filter(Boolean)
       : [];
 
-    // Already configured cleanly? Exit immediately (<1ms, zero writes)
+    // Already configured cleanly (supports both Plasma 5/6.0 rules=/noborder and Plasma 6.5+ Order=/decorationpolicy)?
     const alreadyActive = sections.some((s) => {
       if (!currentRuleIds.includes(s.name)) return false;
       const body = s.lines.join('\n');
       return (
         /(?:^|\n)title\s*=\s*Aura Island(?:\n|$)/.test(body) &&
         /(?:^|\n)above\s*=\s*true(?:\n|$)/.test(body) &&
-        /(?:^|\n)noborder\s*=\s*true(?:\n|$)/.test(body)
+        (/(?:^|\n)noborder\s*=\s*true(?:\n|$)/.test(body) ||
+          /(?:^|\n)decorationpolicy\s*=\s*none(?:\n|$)/.test(body))
       );
     });
     if (alreadyActive) return;
@@ -373,17 +400,12 @@ function setAutostartEnabled(enabled: boolean): boolean {
         let pathLine = '';
         if (app.isPackaged) {
           if (process.env.APPIMAGE) {
-            execCmd = `"${process.env.APPIMAGE}"`;
-          } else if (
-            fs.existsSync('/usr/bin/aura-island') &&
-            process.execPath.includes('Aura Island')
-          ) {
-            execCmd = '/usr/bin/aura-island';
+            execCmd = `"${process.env.APPIMAGE}" --ozone-platform=x11`;
           } else {
-            execCmd = `"${process.execPath}"`;
+            execCmd = `"${process.execPath}" --ozone-platform=x11`;
           }
         } else {
-          execCmd = `"${process.execPath}" "${appPath}"`;
+          execCmd = `"${process.execPath}" --ozone-platform=x11 "${appPath}"`;
           pathLine = `Path=${appPath}\n`;
         }
         fs.writeFileSync(

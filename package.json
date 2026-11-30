@@ -1,6 +1,6 @@
 {
   "name": "aura-island",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Isla dinámica multiplataforma (Linux y Windows) de código abierto",
   "author": {
     "name": "Lionel",
@@ -63,6 +63,9 @@
     ],
     "linux": {
       "icon": "build/icons",
+      "executableArgs": [
+        "--ozone-platform=x11"
+      ],
       "target": [
         "AppImage",
         "deb",

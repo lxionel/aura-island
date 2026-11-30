@@ -1,0 +1,1285 @@
+import { execFile, spawn, ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type {
+  BatteryEvent,
+  BrightnessState,
+  ControlCenterState,
+  DesktopNotification,
+  MediaInfo,
+  PowerProfile,
+  SystemStats,
+  VolumeState,
+} from '../../src/shared/types';
+
+const execFileAsync = promisify(execFile);
+
+const EMPTY_MEDIA: MediaInfo = {
+  active: false,
+  player: '',
+  title: '',
+  artist: '',
+  album: '',
+  artUrl: '',
+  status: 'Stopped',
+  positionSec: 0,
+  durationSec: 0,
+  canGoNext: false,
+  canGoPrevious: false,
+  updatedAt: Date.now(),
+};
+
+export interface BridgeCallbacks {
+  onMedia: (media: MediaInfo) => void;
+  onVolume: (volume: VolumeState) => void;
+  onBrightness: (brightness: BrightnessState) => void;
+  onNotification: (notif: DesktopNotification) => void;
+  onBattery: (ev: BatteryEvent) => void;
+}
+
+export class SystemBridge {
+  private helpersDir: string;
+  private watchers: ChildProcess[] = [];
+  private timers: NodeJS.Timeout[] = [];
+  private imageCache = new Map<string, string>();
+  private lastVolumeKey = '';
+  private lastMuted = false;
+  private lastBrightnessLevel = -1;
+  private lastMediaKey = '';
+  private backlightDir: string | null = null;
+  private sysfsMaxBrightness = 0;
+  private batteryDir: string | null = null;
+  private acDir: string | null = null;
+  private lastCpuTotals: { idle: number; total: number } | null = null;
+  private winBatteryCache: { ts: number; pct: number | null; charging: boolean } | null = null;
+  private lastBatteryCharging: boolean | null = null;
+  private lowAlert20Sent = false;
+  private lowAlert10Sent = false;
+
+  // Persistent Linux MPRIS daemon (eliminates 50 python forks/minute -> 0 forks, <1ms!)
+  private mprisProc: ChildProcess | null = null;
+  private mprisReady = false;
+  private mprisReqSeq = 0;
+  private mprisPending = new Map<
+    number,
+    { resolve: (val: string) => void; timer: NodeJS.Timeout }
+  >();
+  private mediaPollBusy = false;
+
+  // Single-flight coalescing queues + echo suppression (ZERO subprocess pileup & ZERO slider bounce!)
+  private volumeInFlight = false;
+  private pendingVolume: number | null = null;
+  private suppressVolumeEchoUntil = 0;
+
+  private brightnessProc: ChildProcess | null = null;
+  private brightnessReady = false;
+  private brightnessInFlight = false;
+  private pendingBrightness: number | null = null;
+  private cachedMaxBrightness: number | null = null;
+  private suppressBrightnessEchoUntil = 0;
+
+  constructor(helpersDir: string) {
+    this.helpersDir = helpersDir;
+    this.detectBacklightDir();
+    this.detectBatteryDir();
+    this.sampleCpuTotals();
+    this.startBrightnessHelper();
+    this.startMprisDaemon();
+  }
+
+  private startMprisDaemon() {
+    if (process.platform !== 'linux') return;
+    try {
+      const script = path.join(this.helpersDir, 'linux-mpris.py');
+      if (!fs.existsSync(script)) return;
+      const proc = spawn('python3', [script, '--daemon'], { stdio: ['pipe', 'pipe', 'ignore'] });
+      this.mprisProc = proc;
+      let buf = '';
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          if (line === 'READY') {
+            this.mprisReady = true;
+            continue;
+          }
+          const sp = line.indexOf(' ');
+          if (sp <= 0) continue;
+          const id = Number(line.slice(0, sp));
+          const payload = line.slice(sp + 1);
+          const entry = this.mprisPending.get(id);
+          if (entry) {
+            clearTimeout(entry.timer);
+            this.mprisPending.delete(id);
+            entry.resolve(payload);
+          }
+        }
+      });
+      const reset = () => {
+        this.mprisReady = false;
+        this.mprisProc = null;
+        for (const [, entry] of this.mprisPending) {
+          clearTimeout(entry.timer);
+          entry.resolve('');
+        }
+        this.mprisPending.clear();
+      };
+      proc.on('exit', reset);
+      proc.on('error', reset);
+    } catch {
+      this.mprisReady = false;
+      this.mprisProc = null;
+    }
+  }
+
+  private sendMprisDaemon(cmd: string, arg = '', timeoutMs = 1800): Promise<string> {
+    return new Promise((resolve) => {
+      if (
+        !this.mprisReady ||
+        !this.mprisProc ||
+        !this.mprisProc.stdin ||
+        this.mprisProc.killed ||
+        this.mprisProc.stdin.destroyed
+      ) {
+        resolve('');
+        return;
+      }
+      const id = ++this.mprisReqSeq;
+      const timer = setTimeout(() => {
+        this.mprisPending.delete(id);
+        resolve('');
+      }, timeoutMs);
+      this.mprisPending.set(id, { resolve, timer });
+      try {
+        const msg = arg ? `${id} ${cmd} ${arg}\n` : `${id} ${cmd}\n`;
+        this.mprisProc.stdin.write(msg);
+      } catch {
+        clearTimeout(timer);
+        this.mprisPending.delete(id);
+        resolve('');
+      }
+    });
+  }
+
+  private startBrightnessHelper() {
+    if (process.platform !== 'linux') return;
+    try {
+      const script = path.join(this.helpersDir, 'linux-brightness.py');
+      if (!fs.existsSync(script)) return;
+      const proc = spawn('python3', [script], { stdio: ['pipe', 'pipe', 'ignore'] });
+      this.brightnessProc = proc;
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        if (chunk.toString('utf8').includes('READY')) {
+          this.brightnessReady = true;
+        }
+      });
+      proc.on('exit', () => {
+        this.brightnessReady = false;
+        this.brightnessProc = null;
+      });
+      proc.on('error', () => {
+        this.brightnessReady = false;
+        this.brightnessProc = null;
+      });
+    } catch {
+      this.brightnessReady = false;
+      this.brightnessProc = null;
+    }
+  }
+
+  private detectBatteryDir() {
+    if (process.platform !== 'linux') return;
+    try {
+      const base = '/sys/class/power_supply';
+      if (fs.existsSync(base)) {
+        const entries = fs.readdirSync(base);
+        const bat = entries.find((e) => e.startsWith('BAT'));
+        if (bat) this.batteryDir = path.join(base, bat);
+        const ac = entries.find((e) => {
+          if (e.startsWith('AC') || e.startsWith('ADP')) return true;
+          try {
+            return fs.readFileSync(path.join(base, e, 'type'), 'utf8').trim() === 'Mains';
+          } catch {
+            return false;
+          }
+        });
+        if (ac) this.acDir = path.join(base, ac);
+      }
+    } catch {
+      this.batteryDir = null;
+      this.acDir = null;
+    }
+  }
+
+  private readLinuxBattery(): { pct: number | null; charging: boolean } {
+    if (!this.batteryDir) return { pct: null, charging: false };
+    try {
+      const cap = Number(
+        fs.readFileSync(path.join(this.batteryDir, 'capacity'), 'utf8').trim(),
+      );
+      if (Number.isNaN(cap)) return { pct: null, charging: false };
+      const pct = Math.min(100, Math.max(0, Math.round(cap)));
+
+      // ACAD/online flips in <1ms on hardware plug/unplug (far faster than BAT0/status!)
+      if (this.acDir) {
+        try {
+          const onlineRaw = fs.readFileSync(path.join(this.acDir, 'online'), 'utf8').trim();
+          if (onlineRaw === '0' || onlineRaw === '1') {
+            return { pct, charging: onlineRaw === '1' };
+          }
+        } catch {
+          // fallback to BAT0/status
+        }
+      }
+
+      const status = fs
+        .readFileSync(path.join(this.batteryDir, 'status'), 'utf8')
+        .trim()
+        .toLowerCase();
+      return {
+        pct,
+        charging: status === 'charging' || status === 'full',
+      };
+    } catch {
+      // ignore
+    }
+    return { pct: null, charging: false };
+  }
+
+  /** Instant external trigger (e.g. Electron powerMonitor on-ac / on-battery on Windows & Linux) */
+  async notifyPowerSourceChanged(charging: boolean, onBattery: (ev: BatteryEvent) => void) {
+    if (process.platform === 'linux' && this.batteryDir) {
+      const b = this.readLinuxBattery();
+      this.evaluateBatteryState(b.pct, charging, onBattery);
+      return;
+    }
+    if (process.platform === 'win32') {
+      let pct = this.winBatteryCache?.pct ?? null;
+      if (pct === null) {
+        try {
+          const script = path.join(this.helpersDir, 'win-system.ps1');
+          const raw = await this.runHelper(
+            'powershell.exe',
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'get-battery'],
+            3000,
+          );
+          const parsed = JSON.parse(raw) as { pct: number | null; charging: boolean };
+          pct = parsed.pct;
+        } catch {
+          pct = null;
+        }
+      }
+      this.winBatteryCache = { ts: Date.now(), pct, charging };
+      this.evaluateBatteryState(pct, charging, onBattery);
+    }
+  }
+
+  private evaluateBatteryState(
+    pct: number | null,
+    charging: boolean,
+    onBattery: (ev: BatteryEvent) => void,
+  ) {
+    if (pct === null) return;
+
+    // Seed baseline on first read so startup never fires a false alert
+    if (this.lastBatteryCharging === null) {
+      this.lastBatteryCharging = charging;
+      if (!charging && pct <= 20) this.lowAlert20Sent = true;
+      if (!charging && pct <= 10) this.lowAlert10Sent = true;
+      return;
+    }
+
+    if (charging !== this.lastBatteryCharging) {
+      this.lastBatteryCharging = charging;
+      if (charging) {
+        this.lowAlert20Sent = false;
+        this.lowAlert10Sent = false;
+        onBattery({ kind: 'charging', pct, charging: true });
+      } else {
+        onBattery({ kind: 'unplugged', pct, charging: false });
+      }
+      return;
+    }
+
+    if (charging) {
+      if (pct > 24) {
+        this.lowAlert20Sent = false;
+        this.lowAlert10Sent = false;
+      }
+      return;
+    }
+
+    // Discharging: alert cleanly at <= 10% and <= 20%
+    if (pct <= 10 && !this.lowAlert10Sent) {
+      this.lowAlert10Sent = true;
+      this.lowAlert20Sent = true;
+      onBattery({ kind: 'low', pct, charging: false });
+    } else if (pct <= 20 && !this.lowAlert20Sent) {
+      this.lowAlert20Sent = true;
+      onBattery({ kind: 'low', pct, charging: false });
+    }
+  }
+
+  private sampleCpuTotals(): { idle: number; total: number } {
+    const cpus = os.cpus();
+    let idle = 0;
+    let total = 0;
+    for (const c of cpus) {
+      idle += c.times.idle;
+      total += c.times.user + c.times.nice + c.times.sys + c.times.idle + c.times.irq;
+    }
+    if (!this.lastCpuTotals) {
+      this.lastCpuTotals = { idle, total };
+    }
+    return { idle, total };
+  }
+
+  private detectBacklightDir() {
+    if (process.platform !== 'linux') return;
+    try {
+      const base = '/sys/class/backlight';
+      if (fs.existsSync(base)) {
+        const entries = fs.readdirSync(base);
+        if (entries.length > 0) {
+          this.backlightDir = path.join(base, entries[0]);
+          const maxRaw = fs.readFileSync(path.join(this.backlightDir, 'max_brightness'), 'utf8').trim();
+          const parsed = Number(maxRaw);
+          if (parsed > 0 && !Number.isNaN(parsed)) {
+            this.sysfsMaxBrightness = parsed;
+          }
+        }
+      }
+    } catch {
+      this.backlightDir = null;
+      this.sysfsMaxBrightness = 0;
+    }
+  }
+
+  private async runHelper(cmd: string, args: string[], timeout = 4500): Promise<string> {
+    const { stdout } = await execFileAsync(cmd, args, {
+      timeout,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+    });
+    return stdout.trim();
+  }
+
+  private async inlineRemoteImage(url: string): Promise<string> {
+    if (!url || url.startsWith('data:')) return url;
+    if (!url.startsWith('http://') && !url.startsWith('https://')) return '';
+    const cached = this.imageCache.get(url);
+    if (cached) return cached;
+
+    try {
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(t);
+      if (!res.ok) return url;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > 2_500_000) return url;
+      const mime = res.headers.get('content-type') || 'image/jpeg';
+      const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+      if (this.imageCache.size > 40) {
+        const firstKey = this.imageCache.keys().next().value;
+        if (firstKey) this.imageCache.delete(firstKey);
+      }
+      this.imageCache.set(url, dataUrl);
+      return dataUrl;
+    } catch {
+      return url;
+    }
+  }
+
+  async getMediaState(): Promise<MediaInfo> {
+    try {
+      let raw = '';
+      if (process.platform === 'linux') {
+        raw = await this.sendMprisDaemon('state');
+        if (!raw) {
+          const script = path.join(this.helpersDir, 'linux-mpris.py');
+          raw = await this.runHelper('python3', [script, 'state'], 3000);
+        }
+      } else if (process.platform === 'win32') {
+        const script = path.join(this.helpersDir, 'win-media.ps1');
+        raw = await this.runHelper(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'state'],
+          5000,
+        );
+      }
+      if (!raw) return { ...EMPTY_MEDIA, updatedAt: Date.now() };
+      const parsed = JSON.parse(raw) as MediaInfo;
+      if (parsed.artUrl && parsed.artUrl.startsWith('http')) {
+        parsed.artUrl = await this.inlineRemoteImage(parsed.artUrl);
+      }
+      return parsed;
+    } catch {
+      return { ...EMPTY_MEDIA, updatedAt: Date.now() };
+    }
+  }
+
+  async mediaControl(
+    action: 'play-pause' | 'next' | 'previous' | 'seek',
+    value?: number,
+  ): Promise<void> {
+    try {
+      if (process.platform === 'linux') {
+        const arg = action === 'seek' && typeof value === 'number' ? String(value) : '';
+        const viaDaemon = await this.sendMprisDaemon(action, arg, 1800);
+        if (!viaDaemon) {
+          const script = path.join(this.helpersDir, 'linux-mpris.py');
+          const args = [script, action];
+          if (arg) args.push(arg);
+          await this.runHelper('python3', args, 3000);
+        }
+      } else if (process.platform === 'win32') {
+        const script = path.join(this.helpersDir, 'win-media.ps1');
+        const args = [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          script,
+          '-Action',
+          action,
+        ];
+        if (action === 'seek' && typeof value === 'number') {
+          args.push('-Value', String(value));
+        }
+        await this.runHelper('powershell.exe', args, 4000);
+      }
+    } catch {
+      // Ignore transient player errors
+    }
+  }
+
+  async getVolume(): Promise<VolumeState> {
+    try {
+      if (process.platform === 'linux') {
+        const out = await this.runHelper('wpctl', ['get-volume', '@DEFAULT_AUDIO_SINK@'], 2000);
+        // Example: "Volume: 0.80" or "Volume: 0.80 [MUTED]"
+        const match = out.match(/Volume:\s*([0-9.]+)/i);
+        const level = match ? Math.min(100, Math.max(0, Math.round(parseFloat(match[1]) * 100))) : 50;
+        const muted = out.includes('MUTED');
+        this.lastMuted = muted;
+        return { level, muted, available: true };
+      }
+      if (process.platform === 'win32') {
+        const script = path.join(this.helpersDir, 'win-system.ps1');
+        const raw = await this.runHelper(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'get-volume'],
+          4000,
+        );
+        const res = JSON.parse(raw) as VolumeState;
+        this.lastMuted = res.muted;
+        return res;
+      }
+    } catch {
+      // Fallback below
+    }
+    return { level: 50, muted: false, available: false };
+  }
+
+  async setVolume(level: number): Promise<VolumeState> {
+    const clamped = Math.min(100, Math.max(0, Math.round(level)));
+    const nextMuted = clamped === 0 ? this.lastMuted : false;
+    this.lastVolumeKey = `${clamped}:${nextMuted}`;
+    this.suppressVolumeEchoUntil = Date.now() + 650;
+    this.pendingVolume = clamped;
+    void this.flushVolumeQueue();
+    return { level: clamped, muted: nextMuted, available: true };
+  }
+
+  private async flushVolumeQueue(): Promise<void> {
+    if (this.volumeInFlight) return;
+    this.volumeInFlight = true;
+    try {
+      while (this.pendingVolume !== null) {
+        const target = this.pendingVolume;
+        this.pendingVolume = null;
+        this.suppressVolumeEchoUntil = Date.now() + 650;
+        try {
+          if (process.platform === 'linux') {
+            if (this.lastMuted && target > 0) {
+              await this.runHelper('wpctl', ['set-mute', '@DEFAULT_AUDIO_SINK@', '0'], 2000);
+              this.lastMuted = false;
+            }
+            await this.runHelper('wpctl', ['set-volume', '@DEFAULT_AUDIO_SINK@', `${target}%`], 2000);
+            this.lastVolumeKey = `${target}:${this.lastMuted}`;
+          } else if (process.platform === 'win32') {
+            const script = path.join(this.helpersDir, 'win-system.ps1');
+            await this.runHelper(
+              'powershell.exe',
+              [
+                '-NoProfile',
+                '-ExecutionPolicy',
+                'Bypass',
+                '-File',
+                script,
+                '-Action',
+                'set-volume',
+                '-Value',
+                String(target),
+              ],
+              4000,
+            );
+            this.lastMuted = target === 0 ? this.lastMuted : false;
+            this.lastVolumeKey = `${target}:${this.lastMuted}`;
+          }
+        } catch {
+          // ignore transient audio errors
+        }
+      }
+    } finally {
+      this.volumeInFlight = false;
+    }
+  }
+
+  async toggleMute(): Promise<VolumeState> {
+    this.suppressVolumeEchoUntil = Date.now() + 500;
+    try {
+      if (process.platform === 'linux') {
+        await this.runHelper('wpctl', ['set-mute', '@DEFAULT_AUDIO_SINK@', 'toggle'], 2000);
+        const vol = await this.getVolume();
+        this.lastVolumeKey = `${vol.level}:${vol.muted}`;
+        return vol;
+      }
+      if (process.platform === 'win32') {
+        const script = path.join(this.helpersDir, 'win-system.ps1');
+        const raw = await this.runHelper(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'toggle-mute'],
+          4000,
+        );
+        const vol = JSON.parse(raw) as VolumeState;
+        this.lastMuted = vol.muted;
+        this.lastVolumeKey = `${vol.level}:${vol.muted}`;
+        return vol;
+      }
+    } catch {
+      // ignore
+    }
+    return { level: 50, muted: false, available: false };
+  }
+
+  async getBrightness(): Promise<BrightnessState> {
+    try {
+      if (process.platform === 'linux') {
+        // Read sysfs directly first (0.05ms, 0 forks, 100% consistent linear scale with login1.SetBrightness!)
+        if (this.backlightDir) {
+          try {
+            const cur = Number(fs.readFileSync(path.join(this.backlightDir, 'brightness'), 'utf8').trim());
+            const max = Number(fs.readFileSync(path.join(this.backlightDir, 'max_brightness'), 'utf8').trim());
+            if (max > 0 && !Number.isNaN(cur)) {
+              return {
+                level: Math.min(100, Math.max(0, Math.round((cur / max) * 100))),
+                available: true,
+              };
+            }
+          } catch {
+            // fallback to PowerDevil D-Bus
+          }
+        }
+        try {
+          const [curStr, maxStr] = await Promise.all([
+            this.runHelper(
+              'qdbus-qt6',
+              [
+                'org.kde.Solid.PowerManagement',
+                '/org/kde/Solid/PowerManagement/Actions/BrightnessControl',
+                'org.kde.Solid.PowerManagement.Actions.BrightnessControl.brightness',
+              ],
+              1500,
+            ),
+            this.runHelper(
+              'qdbus-qt6',
+              [
+                'org.kde.Solid.PowerManagement',
+                '/org/kde/Solid/PowerManagement/Actions/BrightnessControl',
+                'org.kde.Solid.PowerManagement.Actions.BrightnessControl.brightnessMax',
+              ],
+              1500,
+            ),
+          ]);
+          const cur = Number(curStr);
+          const max = Number(maxStr);
+          if (max > 0 && !Number.isNaN(cur)) {
+            return {
+              level: Math.min(100, Math.max(0, Math.round((cur / max) * 100))),
+              available: true,
+            };
+          }
+        } catch {
+          // ignore
+        }
+      } else if (process.platform === 'win32') {
+        const script = path.join(this.helpersDir, 'win-system.ps1');
+        const raw = await this.runHelper(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'get-brightness'],
+          4000,
+        );
+        return JSON.parse(raw) as BrightnessState;
+      }
+    } catch {
+      // ignore
+    }
+    return { level: 75, available: false };
+  }
+
+  async setBrightness(level: number): Promise<BrightnessState> {
+    const clamped = Math.min(100, Math.max(5, Math.round(level)));
+    this.lastBrightnessLevel = clamped;
+    this.suppressBrightnessEchoUntil = Date.now() + 700;
+
+    // Fast path on Linux: persistent D-Bus helper (~0.22ms, 0% CPU, zero forks!)
+    if (
+      process.platform === 'linux' &&
+      this.brightnessReady &&
+      this.brightnessProc &&
+      this.brightnessProc.stdin &&
+      !this.brightnessProc.killed
+    ) {
+      try {
+        this.brightnessProc.stdin.write(`${clamped}\n`);
+        return { level: clamped, available: true };
+      } catch {
+        this.brightnessReady = false;
+      }
+    }
+
+    // Fallback (non-KDE Linux or Windows): single-flight coalesced writer
+    this.pendingBrightness = clamped;
+    void this.flushBrightnessQueue();
+    return { level: clamped, available: true };
+  }
+
+  private async flushBrightnessQueue(): Promise<void> {
+    if (this.brightnessInFlight) return;
+    this.brightnessInFlight = true;
+    try {
+      while (this.pendingBrightness !== null) {
+        const targetPct = this.pendingBrightness;
+        this.pendingBrightness = null;
+        this.suppressBrightnessEchoUntil = Date.now() + 700;
+        try {
+          if (process.platform === 'linux') {
+            if (!this.cachedMaxBrightness) {
+              const maxStr = await this.runHelper(
+                'qdbus-qt6',
+                [
+                  'org.kde.Solid.PowerManagement',
+                  '/org/kde/Solid/PowerManagement/Actions/BrightnessControl',
+                  'org.kde.Solid.PowerManagement.Actions.BrightnessControl.brightnessMax',
+                ],
+                1500,
+              );
+              const parsed = Number(maxStr);
+              if (parsed > 0) this.cachedMaxBrightness = parsed;
+            }
+            if (this.cachedMaxBrightness && this.cachedMaxBrightness > 0) {
+              const target = Math.round((targetPct / 100) * this.cachedMaxBrightness);
+              await this.runHelper(
+                'qdbus-qt6',
+                [
+                  'org.kde.Solid.PowerManagement',
+                  '/org/kde/Solid/PowerManagement/Actions/BrightnessControl',
+                  'org.kde.Solid.PowerManagement.Actions.BrightnessControl.setBrightnessSilent',
+                  String(target),
+                ],
+                1500,
+              );
+            }
+          } else if (process.platform === 'win32') {
+            const script = path.join(this.helpersDir, 'win-system.ps1');
+            await this.runHelper(
+              'powershell.exe',
+              [
+                '-NoProfile',
+                '-ExecutionPolicy',
+                'Bypass',
+                '-File',
+                script,
+                '-Action',
+                'set-brightness',
+                '-Value',
+                String(targetPct),
+              ],
+              4000,
+            );
+          }
+          this.lastBrightnessLevel = targetPct;
+        } catch {
+          // ignore
+        }
+      }
+    } finally {
+      this.brightnessInFlight = false;
+    }
+  }
+
+  async getMicMute(): Promise<{ muted: boolean; available: boolean }> {
+    try {
+      if (process.platform === 'linux') {
+        const out = await this.runHelper('wpctl', ['get-volume', '@DEFAULT_AUDIO_SOURCE@'], 1500);
+        return { muted: out.includes('MUTED'), available: true };
+      }
+      if (process.platform === 'win32') {
+        const script = path.join(this.helpersDir, 'win-system.ps1');
+        const raw = await this.runHelper(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'get-mic'],
+          3500,
+        );
+        return JSON.parse(raw) as { muted: boolean; available: boolean };
+      }
+    } catch {
+      // ignore
+    }
+    return { muted: false, available: false };
+  }
+
+  async toggleMicMute(): Promise<{ muted: boolean; available: boolean }> {
+    try {
+      if (process.platform === 'linux') {
+        await this.runHelper('wpctl', ['set-mute', '@DEFAULT_AUDIO_SOURCE@', 'toggle'], 1500);
+        return await this.getMicMute();
+      }
+      if (process.platform === 'win32') {
+        const script = path.join(this.helpersDir, 'win-system.ps1');
+        const raw = await this.runHelper(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'toggle-mic'],
+          3500,
+        );
+        return JSON.parse(raw) as { muted: boolean; available: boolean };
+      }
+    } catch {
+      // ignore
+    }
+    return { muted: false, available: false };
+  }
+
+  async getSystemStats(): Promise<SystemStats> {
+    // 1. Real CPU percentage via tick delta
+    const nowCpu = this.sampleCpuTotals();
+    let cpuPct = 0;
+    if (this.lastCpuTotals) {
+      const diffTotal = nowCpu.total - this.lastCpuTotals.total;
+      const diffIdle = nowCpu.idle - this.lastCpuTotals.idle;
+      if (diffTotal > 0) {
+        cpuPct = Math.min(100, Math.max(0, Math.round(((diffTotal - diffIdle) / diffTotal) * 100)));
+      }
+    }
+    this.lastCpuTotals = nowCpu;
+
+    // 2. Real RAM usage (uses MemAvailable on Linux to exclude reclaimable page cache)
+    const totalBytes = os.totalmem();
+    let availBytes = os.freemem();
+    if (process.platform === 'linux') {
+      try {
+        const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+        const availMatch = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+        if (availMatch) availBytes = Number(availMatch[1]) * 1024;
+      } catch {
+        // fallback to os.freemem
+      }
+    }
+    const usedBytes = Math.max(0, totalBytes - availBytes);
+    const ramPct = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0;
+    const ramTotalGb = Number((totalBytes / 1024 ** 3).toFixed(1));
+    const ramUsedGb = Number((usedBytes / 1024 ** 3).toFixed(1));
+
+    // 3. Battery status (instant sysfs read on Linux, 10s cached WMI on Windows)
+    let batteryPct: number | null = null;
+    let batteryCharging = false;
+    if (process.platform === 'linux' && this.batteryDir) {
+      const b = this.readLinuxBattery();
+      batteryPct = b.pct;
+      batteryCharging = b.charging;
+    } else if (process.platform === 'win32') {
+      const now = Date.now();
+      if (!this.winBatteryCache || now - this.winBatteryCache.ts > 10_000) {
+        try {
+          const script = path.join(this.helpersDir, 'win-system.ps1');
+          const raw = await this.runHelper(
+            'powershell.exe',
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'get-battery'],
+            3500,
+          );
+          const parsed = JSON.parse(raw) as { pct: number | null; charging: boolean };
+          this.winBatteryCache = { ts: now, pct: parsed.pct, charging: !!parsed.charging };
+        } catch {
+          this.winBatteryCache = { ts: now, pct: null, charging: false };
+        }
+      }
+      batteryPct = this.winBatteryCache.pct;
+      batteryCharging = this.winBatteryCache.charging;
+    }
+
+    // 4. Mic mute state
+    const mic = await this.getMicMute();
+
+    return {
+      cpuPct,
+      ramPct,
+      ramUsedGb,
+      ramTotalGb,
+      batteryPct,
+      batteryCharging,
+      micMuted: mic.muted,
+      micAvailable: mic.available,
+    };
+  }
+
+  private async getLinuxPowerProfile(): Promise<PowerProfile | null> {
+    try {
+      const out = await this.runHelper(
+        'qdbus-qt6',
+        [
+          '--system',
+          'net.hadess.PowerProfiles',
+          '/net/hadess/PowerProfiles',
+          'org.freedesktop.DBus.Properties.Get',
+          'net.hadess.PowerProfiles',
+          'ActiveProfile',
+        ],
+        1500,
+      );
+      if (out === 'power-saver' || out === 'balanced' || out === 'performance') {
+        return out;
+      }
+    } catch {
+      try {
+        const out = await this.runHelper('powerprofilesctl', ['get'], 1500);
+        if (out === 'power-saver' || out === 'balanced' || out === 'performance') {
+          return out;
+        }
+      } catch {
+        // not available
+      }
+    }
+    return null;
+  }
+
+  async getControlCenterState(keepAwake: boolean): Promise<ControlCenterState> {
+    const empty: ControlCenterState = {
+      wifiEnabled: false,
+      wifiAvailable: false,
+      wifiSsid: '',
+      bluetoothEnabled: false,
+      bluetoothAvailable: false,
+      bluetoothDevice: '',
+      powerProfile: null,
+      keepAwake,
+    };
+
+    if (process.platform === 'linux') {
+      const [wifiRadio, wifiConn, btShow, btConn, powerProfile] = await Promise.all([
+        this.runHelper('nmcli', ['radio', 'wifi'], 1800).catch(() => ''),
+        this.runHelper('nmcli', ['-t', '-f', 'NAME,TYPE', 'con', 'show', '--active'], 1800).catch(
+          () => '',
+        ),
+        this.runHelper('bluetoothctl', ['show'], 1800).catch(() => ''),
+        this.runHelper('bluetoothctl', ['devices', 'Connected'], 1800).catch(() => ''),
+        this.getLinuxPowerProfile(),
+      ]);
+
+      const wifiAvailable = wifiRadio === 'enabled' || wifiRadio === 'disabled';
+      const wifiEnabled = wifiRadio === 'enabled';
+      let wifiSsid = '';
+      if (wifiEnabled && wifiConn) {
+        const line = wifiConn
+          .split('\n')
+          .find((l) => l.includes(':802-11-wireless') || l.includes(':wifi'));
+        if (line) wifiSsid = line.split(':')[0] || '';
+      }
+
+      const btAvailable = btShow.includes('Powered:');
+      const btEnabled = /Powered:\s*yes/i.test(btShow);
+      let bluetoothDevice = '';
+      if (btEnabled && btConn) {
+        const first = btConn.split('\n').find((l) => l.startsWith('Device '));
+        if (first) {
+          // Format: "Device AA:BB:CC:DD:EE:FF Device Name"
+          bluetoothDevice = first.replace(/^Device\s+[0-9A-Fa-f:]+\s+/, '').trim();
+        }
+      }
+
+      return {
+        wifiEnabled,
+        wifiAvailable,
+        wifiSsid,
+        bluetoothEnabled: btEnabled,
+        bluetoothAvailable: btAvailable,
+        bluetoothDevice,
+        powerProfile,
+        keepAwake,
+      };
+    }
+
+    if (process.platform === 'win32') {
+      try {
+        const script = path.join(this.helpersDir, 'win-system.ps1');
+        const raw = await this.runHelper(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'get-control'],
+          5000,
+        );
+        const parsed = JSON.parse(raw) as Partial<ControlCenterState>;
+        return {
+          ...empty,
+          ...parsed,
+          keepAwake,
+        };
+      } catch {
+        return empty;
+      }
+    }
+
+    return empty;
+  }
+
+  async toggleWifi(keepAwake: boolean): Promise<ControlCenterState> {
+    try {
+      if (process.platform === 'linux') {
+        const cur = await this.runHelper('nmcli', ['radio', 'wifi'], 1800).catch(() => 'disabled');
+        const next = cur === 'enabled' ? 'off' : 'on';
+        await this.runHelper('nmcli', ['radio', 'wifi', next], 3000);
+      } else if (process.platform === 'win32') {
+        const script = path.join(this.helpersDir, 'win-system.ps1');
+        await this.runHelper(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'toggle-wifi'],
+          5000,
+        );
+      }
+    } catch {
+      // ignore
+    }
+    return await this.getControlCenterState(keepAwake);
+  }
+
+  async toggleBluetooth(keepAwake: boolean): Promise<ControlCenterState> {
+    try {
+      if (process.platform === 'linux') {
+        const show = await this.runHelper('bluetoothctl', ['show'], 1800).catch(() => '');
+        const isOn = /Powered:\s*yes/i.test(show);
+        if (!isOn) {
+          await this.runHelper('rfkill', ['unblock', 'bluetooth'], 1500).catch(() => '');
+          await this.runHelper('bluetoothctl', ['power', 'on'], 2500);
+        } else {
+          await this.runHelper('bluetoothctl', ['power', 'off'], 2500);
+        }
+      } else if (process.platform === 'win32') {
+        const script = path.join(this.helpersDir, 'win-system.ps1');
+        await this.runHelper(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'toggle-bt'],
+          5000,
+        );
+      }
+    } catch {
+      // ignore
+    }
+    return await this.getControlCenterState(keepAwake);
+  }
+
+  async cyclePowerProfile(keepAwake: boolean): Promise<ControlCenterState> {
+    try {
+      if (process.platform === 'linux') {
+        const order: PowerProfile[] = ['power-saver', 'balanced', 'performance'];
+        const cur = await this.getLinuxPowerProfile();
+        const idx = cur ? order.indexOf(cur) : 0;
+        const next = order[(idx + 1) % order.length];
+        try {
+          await this.runHelper(
+            'gdbus',
+            [
+              'call',
+              '--system',
+              '--dest',
+              'net.hadess.PowerProfiles',
+              '--object-path',
+              '/net/hadess/PowerProfiles',
+              '--method',
+              'org.freedesktop.DBus.Properties.Set',
+              'net.hadess.PowerProfiles',
+              'ActiveProfile',
+              `<'${next}'>`,
+            ],
+            2000,
+          );
+        } catch {
+          await this.runHelper('powerprofilesctl', ['set', next], 2000).catch(() => '');
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return await this.getControlCenterState(keepAwake);
+  }
+
+  takeScreenshot() {
+    try {
+      if (process.platform === 'linux') {
+        const child = spawn('spectacle', ['-r'], { detached: true, stdio: 'ignore' });
+        child.on('error', () => {
+          const fallback = spawn('gnome-screenshot', ['-a'], { detached: true, stdio: 'ignore' });
+          fallback.on('error', () => {});
+          fallback.unref();
+        });
+        child.unref();
+      } else if (process.platform === 'win32') {
+        const child = spawn('explorer.exe', ['ms-screenclip:'], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.on('error', () => {});
+        child.unref();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  lockScreen() {
+    try {
+      if (process.platform === 'linux') {
+        const child = spawn('loginctl', ['lock-session'], { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
+      } else if (process.platform === 'win32') {
+        const child = spawn('rundll32.exe', ['user32.dll,LockWorkStation'], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.on('error', () => {});
+        child.unref();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async startWatchers(callbacks: BridgeCallbacks) {
+    // Seed initial baseline so we don't fire fake HUD popups on startup
+    const initVol = await this.getVolume();
+    this.lastVolumeKey = `${initVol.level}:${initVol.muted}`;
+    const initBright = await this.getBrightness();
+    this.lastBrightnessLevel = initBright.level;
+
+    // Non-overlapping media poller (every 1.8s via 0-fork persistent daemon on Linux)
+    const mediaInterval = setInterval(async () => {
+      if (this.mediaPollBusy) return;
+      this.mediaPollBusy = true;
+      try {
+        const m = await this.getMediaState();
+        const key = `${m.active}|${m.status}|${m.title}|${m.artist}|${Math.floor(m.positionSec)}`;
+        if (key !== this.lastMediaKey) {
+          this.lastMediaKey = key;
+          callbacks.onMedia(m);
+        }
+      } finally {
+        this.mediaPollBusy = false;
+      }
+    }, 1800);
+    this.timers.push(mediaInterval);
+
+    if (process.platform === 'linux') {
+      // 1. Real-time audio volume watcher via pactl subscribe
+      try {
+        const pactl = spawn('pactl', ['subscribe'], { stdio: ['ignore', 'pipe', 'ignore'] });
+        let volDebounce: NodeJS.Timeout | null = null;
+        pactl.stdout?.on('data', (chunk: Buffer) => {
+          const text = chunk.toString('utf8');
+          if (text.includes("Event 'change' on sink")) {
+            if (Date.now() < this.suppressVolumeEchoUntil) return;
+            if (volDebounce) clearTimeout(volDebounce);
+            volDebounce = setTimeout(async () => {
+              if (Date.now() < this.suppressVolumeEchoUntil) return;
+              const vol = await this.getVolume();
+              const k = `${vol.level}:${vol.muted}`;
+              if (k !== this.lastVolumeKey) {
+                this.lastVolumeKey = k;
+                callbacks.onVolume(vol);
+              }
+            }, 120);
+          }
+        });
+        pactl.on('error', () => {});
+        this.watchers.push(pactl);
+      } catch {
+        // ignore
+      }
+
+      // 2. Ultra-lightweight sysfs backlight watcher (450ms, cached max_brightness => 1 file read!)
+      if (this.backlightDir && this.sysfsMaxBrightness > 0) {
+        const brightPath = path.join(this.backlightDir, 'brightness');
+        const brightInterval = setInterval(() => {
+          try {
+            const cur = Number(fs.readFileSync(brightPath, 'utf8').trim());
+            if (!Number.isNaN(cur)) {
+              const lvl = Math.min(100, Math.max(0, Math.round((cur / this.sysfsMaxBrightness) * 100)));
+              if (Date.now() < this.suppressBrightnessEchoUntil) {
+                this.lastBrightnessLevel = lvl;
+                return;
+              }
+              if (this.lastBrightnessLevel !== -1 && Math.abs(lvl - this.lastBrightnessLevel) >= 1) {
+                this.lastBrightnessLevel = lvl;
+                callbacks.onBrightness({ level: lvl, available: true });
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }, 450);
+        this.timers.push(brightInterval);
+      }
+
+      // 3. Real-time kernel uevent battery & charger watcher (<5ms latency, 0% CPU idle!)
+      if (this.batteryDir) {
+        const initBat = this.readLinuxBattery();
+        this.evaluateBatteryState(initBat.pct, initBat.charging, callbacks.onBattery);
+
+        try {
+          const udev = spawn(
+            'udevadm',
+            ['monitor', '--kernel', '--subsystem-match=power_supply'],
+            { stdio: ['ignore', 'pipe', 'ignore'] },
+          );
+          udev.stdout?.on('data', (chunk: Buffer) => {
+            if (chunk.toString('utf8').includes('power_supply')) {
+              const b = this.readLinuxBattery();
+              this.evaluateBatteryState(b.pct, b.charging, callbacks.onBattery);
+            }
+          });
+          udev.on('error', () => {});
+          this.watchers.push(udev);
+        } catch {
+          // fallback timer below handles it
+        }
+
+        // Low-frequency safety fallback (10s) for gradual percentage drops (20% / 10%)
+        const batInterval = setInterval(() => {
+          const b = this.readLinuxBattery();
+          this.evaluateBatteryState(b.pct, b.charging, callbacks.onBattery);
+        }, 10_000);
+        this.timers.push(batInterval);
+      }
+
+      // 4. Desktop notifications monitor via D-Bus BecomeMonitor
+      try {
+        const script = path.join(this.helpersDir, 'linux-notify-watch.py');
+        const notifProc = spawn('python3', [script], { stdio: ['ignore', 'pipe', 'ignore'] });
+        let buffer = '';
+        notifProc.stdout?.on('data', (chunk: Buffer) => {
+          buffer += chunk.toString('utf8');
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            try {
+              const data = JSON.parse(line) as {
+                appName: string;
+                title: string;
+                body: string;
+                timestamp: number;
+              };
+              callbacks.onNotification({
+                id: `${data.timestamp}-${Math.random().toString(36).slice(2, 7)}`,
+                appName: data.appName,
+                title: data.title,
+                body: data.body,
+                timestamp: data.timestamp || Date.now(),
+                read: false,
+              });
+            } catch {
+              // ignore malformed lines
+            }
+          }
+        });
+        notifProc.on('error', () => {});
+        this.watchers.push(notifProc);
+      } catch {
+        // ignore
+      }
+    } else if (process.platform === 'win32') {
+      // On Windows, poll volume & brightness gently every 900ms for hardware key HUD
+      const winPoll = setInterval(async () => {
+        if (Date.now() >= this.suppressVolumeEchoUntil) {
+          const vol = await this.getVolume();
+          const k = `${vol.level}:${vol.muted}`;
+          if (vol.available && k !== this.lastVolumeKey) {
+            this.lastVolumeKey = k;
+            callbacks.onVolume(vol);
+          }
+        }
+        if (Date.now() >= this.suppressBrightnessEchoUntil) {
+          const br = await this.getBrightness();
+          if (br.available && this.lastBrightnessLevel !== -1 && br.level !== this.lastBrightnessLevel) {
+            this.lastBrightnessLevel = br.level;
+            callbacks.onBrightness(br);
+          }
+        }
+      }, 900);
+      this.timers.push(winPoll);
+
+      // Gentle Windows battery watcher (every 4.5s)
+      const winBatPoll = setInterval(async () => {
+        try {
+          const script = path.join(this.helpersDir, 'win-system.ps1');
+          const raw = await this.runHelper(
+            'powershell.exe',
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'get-battery'],
+            3500,
+          );
+          const parsed = JSON.parse(raw) as { pct: number | null; charging: boolean };
+          this.winBatteryCache = { ts: Date.now(), pct: parsed.pct, charging: !!parsed.charging };
+          this.evaluateBatteryState(parsed.pct, !!parsed.charging, callbacks.onBattery);
+        } catch {
+          // ignore
+        }
+      }, 4500);
+      this.timers.push(winBatPoll);
+    }
+  }
+
+  stop() {
+    for (const t of this.timers) clearInterval(t);
+    this.timers = [];
+    if (this.mprisProc) {
+      try {
+        this.mprisProc.kill();
+      } catch {
+        // ignore
+      }
+      this.mprisProc = null;
+      this.mprisReady = false;
+    }
+    if (this.brightnessProc) {
+      try {
+        this.brightnessProc.kill();
+      } catch {
+        // ignore
+      }
+      this.brightnessProc = null;
+      this.brightnessReady = false;
+    }
+    for (const p of this.watchers) {
+      try {
+        p.kill();
+      } catch {
+        // ignore
+      }
+    }
+    this.watchers = [];
+  }
+}

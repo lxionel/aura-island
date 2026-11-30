@@ -1,0 +1,1061 @@
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  powerMonitor,
+  powerSaveBlocker,
+  screen,
+  shell,
+  Tray,
+} from 'electron';
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { SystemBridge } from './services/systemBridge';
+import { fetchLyrics } from './services/webServices';
+import {
+  ALL_NOTCH_PAGES,
+  migrateEnabledPages,
+  sanitizeEnabledPages,
+  type AuraSettings,
+  type DesktopNotification,
+  type NotchPage,
+  type ShelfFile,
+} from '../src/shared/types';
+
+// Allow notification chime Web Audio playback even before first click in notchWindow
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+// Single instance lock
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (notchWindow && !notchWindow.isDestroyed()) {
+      if (!notchWindow.isVisible()) notchWindow.showInactive();
+      setExpandedState(!isExpanded, true);
+    }
+  });
+}
+
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('enable-transparent-visuals');
+}
+
+const isDev = !app.isPackaged && !!process.env.VITE_DEV_SERVER_URL;
+
+// ONE permanent fixed window size — NEVER resized or moved on hover!
+// Eliminates the XWayland left-jump completely. Input click-through is handled via ShapeInput.
+const FIXED_WIN = { width: 612, height: 260 };
+
+const DEFAULT_SETTINGS: AuraSettings = {
+  size: 'auto',
+  minimalNotch: false,
+  mascotEyes: false,
+  showDateAndTime: true,
+  reminderSounds: true,
+  hoverToExpand: true,
+  showLyricsPanel: true,
+  showHudPopups: true,
+  demoMode: false,
+  pomodoroWorkMin: 25,
+  pomodoroShortMin: 5,
+  pomodoroLongMin: 15,
+  pomodoroRounds: 4,
+  enabledPages: [...ALL_NOTCH_PAGES],
+  knownPages: [...ALL_NOTCH_PAGES],
+};
+
+let notchWindow: BrowserWindow | null = null;
+let settingsWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let bridge: SystemBridge | null = null;
+let inputShapeProc: ChildProcess | null = null;
+let isQuitting = false;
+let keepAwakeBlockerId: number | null = null;
+
+// Shared state in main process (single source of truth for Notch + Settings window!)
+let settings: AuraSettings = { ...DEFAULT_SETTINGS };
+let notificationsHistory: DesktopNotification[] = [];
+
+// Cursor-driven hover state machine (60Hz live-border tracking + instant mid-flight reversal!)
+let isExpanded = false;
+let isHudActive = false;
+let keepOpenLock = false;
+let pointerInNotchWindow = false;
+let closedNotchW = 180;
+let closedNotchH = 32;
+let expandedNotchW = 408;
+let expandedNotchH = 178;
+// Keeps horizontal hitbox generous briefly when user clicks 💬 to narrow 556px -> 408px
+// so the notch stays open instead of closing because cursor was on the old left button!
+let prevExpandedW = 408;
+let widthShrinkGraceUntil = 0;
+let prevExpandedH = 178;
+let heightShrinkGraceUntil = 0;
+// Mirrors the live visual notch size in main process so border detection & mid-close re-entry are exact!
+let liveNotchW = 180;
+let liveNotchH = 32;
+let hoverEnterSince = 0;
+let hoverLeaveSince = 0;
+let shrinkTimer: NodeJS.Timeout | null = null;
+let hudTimer: NodeJS.Timeout | null = null;
+let cursorTimer: NodeJS.Timeout | null = null;
+let cachedPrimaryBounds = { x: 0, y: 0, width: 1366, height: 768 };
+
+function refreshPrimaryDisplayBounds() {
+  try {
+    cachedPrimaryBounds = screen.getPrimaryDisplay().bounds;
+  } catch {
+    // keep cached fallback
+  }
+}
+
+function getSettingsFilePath(): string {
+  return path.join(app.getPath('userData'), 'aura-settings-v4.json');
+}
+
+function loadSettingsFromDisk(): AuraSettings {
+  try {
+    const raw = fs.readFileSync(getSettingsFilePath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    const merged = { ...DEFAULT_SETTINGS, ...parsed };
+    const migratedPages = migrateEnabledPages(parsed.enabledPages, parsed.knownPages);
+    const next: AuraSettings = {
+      ...merged,
+      enabledPages: migratedPages,
+      knownPages: [...ALL_NOTCH_PAGES],
+    };
+    if (
+      JSON.stringify(parsed.enabledPages) !== JSON.stringify(migratedPages) ||
+      JSON.stringify(parsed.knownPages) !== JSON.stringify(ALL_NOTCH_PAGES)
+    ) {
+      saveSettingsToDisk(next);
+    }
+    return next;
+  } catch {
+    return {
+      ...DEFAULT_SETTINGS,
+      enabledPages: [...ALL_NOTCH_PAGES],
+      knownPages: [...ALL_NOTCH_PAGES],
+    };
+  }
+}
+
+function saveSettingsToDisk(next: AuraSettings) {
+  try {
+    fs.writeFileSync(getSettingsFilePath(), JSON.stringify(next, null, 2), 'utf8');
+  } catch {
+    // ignore
+  }
+}
+
+function resolveHelpersDir(): string {
+  if (app.isPackaged) return path.join(process.resourcesPath, 'helpers');
+  const candidate = path.join(__dirname, '..', 'electron', 'helpers');
+  return fs.existsSync(candidate) ? candidate : path.join(process.cwd(), 'electron', 'helpers');
+}
+
+function getLinuxAutostartPath(): string {
+  return path.join(os.homedir(), '.config', 'autostart', 'aura-island.desktop');
+}
+
+function getAutostartEnabled(): boolean {
+  if (process.platform === 'linux') return fs.existsSync(getLinuxAutostartPath());
+  try {
+    return app.getLoginItemSettings().openAtLogin;
+  } catch {
+    return false;
+  }
+}
+
+function setAutostartEnabled(enabled: boolean): boolean {
+  if (process.platform === 'linux') {
+    const filePath = getLinuxAutostartPath();
+    try {
+      if (enabled) {
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        const execCmd = app.isPackaged
+          ? `"${process.execPath}"`
+          : `"${path.join(process.cwd(), 'scripts', 'launch-aura.sh')}"`;
+        fs.writeFileSync(
+          filePath,
+          `[Desktop Entry]
+Type=Application
+Name=Aura Island
+Comment=Dynamic Island for Linux and Windows
+Exec=${execCmd}
+Terminal=false
+X-GNOME-Autostart-enabled=true
+Categories=Utility;
+`,
+          'utf8',
+        );
+        return true;
+      } else {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        return false;
+      }
+    } catch {
+      return getAutostartEnabled();
+    }
+  }
+  try {
+    app.setLoginItemSettings({ openAtLogin: enabled });
+    return app.getLoginItemSettings().openAtLogin;
+  } catch {
+    return false;
+  }
+}
+
+function createTrayIcon() {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+    <rect x="2" y="6" width="20" height="12" rx="6" fill="#000000" stroke="#38bdf8" stroke-width="1.6"/>
+    <circle cx="8" cy="12" r="2.2" fill="#38bdf8"/>
+    <rect x="12.5" y="10" width="1.5" height="4" rx="0.75" fill="#ffffff"/>
+    <rect x="15" y="8.5" width="1.5" height="7" rx="0.75" fill="#ffffff"/>
+    <rect x="17.5" y="10.5" width="1.5" height="3" rx="0.75" fill="#ffffff"/>
+  </svg>`;
+  return nativeImage.createFromDataURL(
+    `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`,
+  );
+}
+
+function startLinuxInputShapeHelper() {
+  if (process.platform !== 'linux' || inputShapeProc) return;
+  try {
+    const script = path.join(resolveHelpersDir(), 'linux-input-shape.py');
+    inputShapeProc = spawn('python3', [script], { stdio: ['pipe', 'ignore', 'ignore'] });
+    inputShapeProc.on('exit', () => {
+      inputShapeProc = null;
+    });
+    inputShapeProc.on('error', () => {
+      inputShapeProc = null;
+    });
+  } catch {
+    inputShapeProc = null;
+  }
+}
+
+function setLinuxInputRegion(x: number, y: number, width: number, height: number) {
+  if (process.platform !== 'linux' || !notchWindow || notchWindow.isDestroyed()) return;
+  if (!inputShapeProc || !inputShapeProc.stdin || inputShapeProc.stdin.destroyed) {
+    startLinuxInputShapeHelper();
+  }
+  if (!inputShapeProc?.stdin || inputShapeProc.stdin.destroyed) return;
+  try {
+    const xid = notchWindow.getNativeWindowHandle().readUInt32LE(0);
+    inputShapeProc.stdin.write(`${xid} ${Math.round(x)} ${Math.round(y)} ${Math.round(width)} ${Math.round(height)}\n`);
+  } catch {
+    // ignore transient XID errors
+  }
+}
+
+function syncInputRegion() {
+  if (process.platform !== 'linux') return;
+  if (isExpanded || shrinkTimer !== null) {
+    // Keep full interactive region open while expanded AND while smoothly shrinking
+    // so re-entering mid-animation reverses immediately!
+    setLinuxInputRegion(0, 0, FIXED_WIN.width, FIXED_WIN.height);
+  } else if (isHudActive) {
+    const w = 340;
+    const x = Math.round((FIXED_WIN.width - w) / 2);
+    setLinuxInputRegion(x, 0, w, 66);
+  } else {
+    // Tight input region around the closed 168x32 notch — everything else is 100% click-through!
+    const w = Math.max(176, closedNotchW + 12);
+    const h = Math.max(36, closedNotchH + 4);
+    const x = Math.round((FIXED_WIN.width - w) / 2);
+    setLinuxInputRegion(x, 0, w, h);
+  }
+}
+
+function positionNotchWin() {
+  if (!notchWindow || notchWindow.isDestroyed()) return;
+  const display = screen.getPrimaryDisplay();
+  const { x: bx, y: by, width: bw } = display.bounds;
+  const targetX = Math.round(bx + (bw - FIXED_WIN.width) / 2);
+  const b = notchWindow.getBounds();
+  if (b.x !== targetX || b.y !== by || b.width !== FIXED_WIN.width || b.height !== FIXED_WIN.height) {
+    notchWindow.setBounds({ x: targetX, y: by, width: FIXED_WIN.width, height: FIXED_WIN.height }, false);
+  }
+}
+
+// Instant zero-jump expansion/contraction with mid-flight reversal!
+function setExpandedState(nextExpanded: boolean, focusWindow = false) {
+  if (!notchWindow || notchWindow.isDestroyed()) return;
+
+  if (shrinkTimer) {
+    clearTimeout(shrinkTimer);
+    shrinkTimer = null;
+  }
+
+  if (nextExpanded) {
+    if (isExpanded) {
+      if (focusWindow) notchWindow.focus();
+      return;
+    }
+    isExpanded = true;
+    pointerInNotchWindow = true;
+    hoverLeaveSince = 0;
+
+    if (process.platform === 'linux') {
+      setLinuxInputRegion(0, 0, FIXED_WIN.width, FIXED_WIN.height);
+      if (focusWindow) notchWindow.focus();
+    } else {
+      notchWindow.setIgnoreMouseEvents(false);
+      if (focusWindow) notchWindow.focus();
+    }
+    notchWindow.webContents.send('event:expanded', true);
+  } else {
+    if (!isExpanded) return;
+    isExpanded = false;
+    keepOpenLock = false;
+    hoverEnterSince = 0;
+
+    // Immediately trigger smooth cushioned exit spring; keep input region alive during
+    // contraction so moving cursor back in mid-close immediately reverses the spring!
+    notchWindow.webContents.send('event:expanded', false);
+
+    shrinkTimer = setTimeout(() => {
+      shrinkTimer = null;
+      if (!notchWindow || notchWindow.isDestroyed() || isExpanded) return;
+      liveNotchW = closedNotchW;
+      liveNotchH = closedNotchH;
+      if (process.platform === 'linux') {
+        syncInputRegion();
+      } else {
+        notchWindow.setIgnoreMouseEvents(true, { forward: true });
+      }
+    }, 460);
+  }
+}
+
+function triggerTransientHud(durationMs = 2200) {
+  if (!settings.showHudPopups || isExpanded) return;
+  isHudActive = true;
+  if (process.platform === 'linux') syncInputRegion();
+  if (hudTimer) clearTimeout(hudTimer);
+  hudTimer = setTimeout(() => {
+    isHudActive = false;
+    if (!isExpanded && process.platform === 'linux') {
+      syncInputRegion();
+    }
+  }, durationMs);
+}
+
+// Adaptive exact-border cursor tracker:
+// - 60Hz (16ms) when expanded, mid-close, or cursor is near the top bezel (y <= 96px)
+// - 9Hz (110ms) when closed & idle far below the notch (saves ~90% idle Main CPU!)
+function wakeCursorLoop() {
+  if (cursorTimer) {
+    clearTimeout(cursorTimer);
+    cursorTimer = null;
+  }
+  runCursorHoverTick();
+}
+
+function runCursorHoverTick() {
+  if (isQuitting) return;
+  let nextDelayMs = 110;
+
+  if (notchWindow && !notchWindow.isDestroyed() && notchWindow.isVisible()) {
+    const pt = screen.getCursorScreenPoint();
+    const display = cachedPrimaryBounds;
+    const centerX = display.x + display.width / 2;
+    const now = Date.now();
+    const nearTop = pt.y <= display.y + 96;
+
+    if (isExpanded || shrinkTimer !== null || pointerInNotchWindow || nearTop) {
+      nextDelayMs = 16;
+    }
+
+    // Smoothly track current visual notch edge when active
+    if (isExpanded || shrinkTimer !== null) {
+      const targetW = isExpanded ? expandedNotchW : closedNotchW;
+      const targetH = isExpanded ? expandedNotchH : closedNotchH;
+      const lerp = isExpanded ? 0.24 : 0.2;
+      liveNotchW += (targetW - liveNotchW) * lerp;
+      liveNotchH += (targetH - liveNotchH) * lerp;
+    }
+
+    if (!isExpanded) {
+      if (settings.hoverToExpand) {
+        const checkW = shrinkTimer !== null ? Math.max(closedNotchW, liveNotchW) : closedNotchW;
+        const checkH = shrinkTimer !== null ? Math.max(closedNotchH, liveNotchH) : closedNotchH;
+        const halfW = checkW / 2 + 6;
+        const hitH = checkH + 4;
+
+        const insideVisualCoords =
+          pt.x >= centerX - halfW &&
+          pt.x <= centerX + halfW &&
+          pt.y >= display.y &&
+          pt.y <= display.y + hitH;
+
+        const inside =
+          process.platform === 'linux'
+            ? pointerInNotchWindow && insideVisualCoords
+            : insideVisualCoords;
+
+        if (inside) {
+          if (shrinkTimer !== null) {
+            hoverEnterSince = 0;
+            setExpandedState(true, false);
+          } else {
+            if (hoverEnterSince === 0) hoverEnterSince = now;
+            if (now - hoverEnterSince >= 25) {
+              hoverEnterSince = 0;
+              setExpandedState(true, false);
+            }
+          }
+        } else {
+          hoverEnterSince = 0;
+        }
+      }
+    } else {
+      const effectiveW =
+        now < widthShrinkGraceUntil ? Math.max(expandedNotchW, prevExpandedW) : expandedNotchW;
+      const effectiveH =
+        now < heightShrinkGraceUntil ? Math.max(expandedNotchH, prevExpandedH) : expandedNotchH;
+      const halfW = effectiveW / 2 + 6;
+      const hitH = effectiveH + 6;
+      const insideExpandedCoords =
+        pt.x >= centerX - halfW &&
+        pt.x <= centerX + halfW &&
+        pt.y >= display.y &&
+        pt.y <= display.y + hitH;
+
+      const insideExpanded =
+        process.platform === 'linux'
+          ? pointerInNotchWindow && insideExpandedCoords
+          : insideExpandedCoords;
+
+      if (insideExpanded || keepOpenLock) {
+        hoverLeaveSince = 0;
+      } else {
+        if (hoverLeaveSince === 0) hoverLeaveSince = now;
+        if (now - hoverLeaveSince >= 32) {
+          hoverLeaveSince = 0;
+          setExpandedState(false, false);
+        }
+      }
+    }
+  }
+
+  cursorTimer = setTimeout(runCursorHoverTick, nextDelayMs);
+}
+
+function startCursorHoverLoop() {
+  refreshPrimaryDisplayBounds();
+  wakeCursorLoop();
+}
+
+function createNotchWindow() {
+  const display = screen.getPrimaryDisplay();
+  const startX = Math.round(display.bounds.x + (display.bounds.width - FIXED_WIN.width) / 2);
+
+  notchWindow = new BrowserWindow({
+    title: 'Aura Island',
+    width: FIXED_WIN.width,
+    height: FIXED_WIN.height,
+    x: startX,
+    y: display.bounds.y,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    movable: false,
+    hasShadow: false,
+    focusable: true,
+    fullscreenable: false,
+    minimizable: false,
+    maximizable: false,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  notchWindow.setAlwaysOnTop(true, 'screen-saver');
+  notchWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+
+  if (process.platform !== 'linux') {
+    notchWindow.setIgnoreMouseEvents(true, { forward: true });
+  }
+
+  notchWindow.once('ready-to-show', () => {
+    if (!notchWindow) return;
+    positionNotchWin();
+    notchWindow.showInactive();
+    if (process.platform === 'linux') {
+      startLinuxInputShapeHelper();
+      syncInputRegion();
+      setTimeout(() => syncInputRegion(), 150);
+    }
+  });
+
+  notchWindow.on('close', (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      notchWindow?.hide();
+    }
+  });
+
+  if (isDev && process.env.VITE_DEV_SERVER_URL) {
+    notchWindow.loadURL(`${process.env.VITE_DEV_SERVER_URL}#notch`);
+  } else {
+    notchWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), { hash: 'notch' });
+  }
+
+  notchWindow.on('closed', () => {
+    notchWindow = null;
+  });
+
+  const onDisplayChange = () => {
+    refreshPrimaryDisplayBounds();
+    if (!notchWindow || notchWindow.isDestroyed()) return;
+    positionNotchWin();
+    syncInputRegion();
+  };
+  screen.on('display-metrics-changed', onDisplayChange);
+  screen.on('display-added', onDisplayChange);
+  screen.on('display-removed', onDisplayChange);
+}
+
+function openSettingsWindow(section = 'general') {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    settingsWindow.show();
+    settingsWindow.focus();
+    settingsWindow.webContents.send('event:settings-section', section);
+    return;
+  }
+
+  settingsWindow = new BrowserWindow({
+    title: 'Aura Island Settings',
+    width: 650,
+    height: 510,
+    minWidth: 580,
+    minHeight: 440,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: true,
+    center: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  settingsWindow.once('ready-to-show', () => {
+    settingsWindow?.show();
+    settingsWindow?.focus();
+    settingsWindow?.webContents.send('event:settings-section', section);
+  });
+
+  if (isDev && process.env.VITE_DEV_SERVER_URL) {
+    settingsWindow.loadURL(`${process.env.VITE_DEV_SERVER_URL}#settings`);
+  } else {
+    settingsWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), {
+      hash: 'settings',
+    });
+  }
+
+  settingsWindow.on('closed', () => {
+    settingsWindow = null;
+  });
+}
+
+function broadcast(channel: string, payload?: unknown) {
+  if (notchWindow && !notchWindow.isDestroyed()) {
+    notchWindow.webContents.send(channel, payload);
+  }
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    settingsWindow.webContents.send(channel, payload);
+  }
+}
+
+const TRAY_PAGE_LABELS: Record<NotchPage, string> = {
+  music: 'Música y Letras',
+  pomodoro: 'Pomodoro',
+  notifications: 'Notificaciones',
+  calendar: 'Calendario',
+  system: 'Sistema',
+  control: 'Centro de control',
+  shelf: 'Archivos',
+  todo: 'Tareas',
+};
+
+function buildTrayMenu() {
+  const openPage = (page: NotchPage) => {
+    if (!notchWindow) return;
+    if (!notchWindow.isVisible()) notchWindow.showInactive();
+    setExpandedState(true, true);
+    setTimeout(() => notchWindow?.webContents.send('event:open-page', page), 45);
+  };
+
+  const activePages = sanitizeEnabledPages(settings.enabledPages);
+
+  return Menu.buildFromTemplate([
+    {
+      label: 'Abrir / Cerrar isla (Ctrl+Alt+Space)',
+      click: () => setExpandedState(!isExpanded, true),
+    },
+    { type: 'separator' },
+    ...activePages.map((p) => ({
+      label: TRAY_PAGE_LABELS[p] || p,
+      click: () => openPage(p),
+    })),
+    { type: 'separator' },
+    { label: 'Personalizar pestañas…', click: () => openSettingsWindow('tabs') },
+    { label: 'Configuración…', click: () => openSettingsWindow('general') },
+    {
+      label: 'Mostrar / Ocultar isla',
+      click: () => {
+        if (!notchWindow) return;
+        if (notchWindow.isVisible()) notchWindow.hide();
+        else notchWindow.showInactive();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Salir de Aura Island',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+}
+
+function createTray() {
+  tray = new Tray(createTrayIcon());
+  tray.setToolTip('Aura Island (Ctrl+Alt+Space)');
+  tray.setContextMenu(buildTrayMenu());
+  tray.on('click', () => setExpandedState(!isExpanded, true));
+}
+
+function registerIpc() {
+  ipcMain.handle('system:get-autostart', () => getAutostartEnabled());
+  ipcMain.handle('system:set-autostart', (_e, enabled: boolean) => setAutostartEnabled(enabled));
+
+  ipcMain.handle('system:snapshot', async () => {
+    const autostart = getAutostartEnabled();
+    if (!bridge) {
+      return {
+        platform: process.platform,
+        autostart,
+        settings,
+        media: {
+          active: false,
+          player: '',
+          title: '',
+          artist: '',
+          album: '',
+          artUrl: '',
+          status: 'Stopped',
+          positionSec: 0,
+          durationSec: 0,
+          canGoNext: false,
+          canGoPrevious: false,
+          updatedAt: Date.now(),
+        },
+        volume: { level: 50, muted: false, available: false },
+        brightness: { level: 75, available: false },
+        notifications: notificationsHistory,
+      };
+    }
+    const [media, volume, brightness] = await Promise.all([
+      bridge.getMediaState(),
+      bridge.getVolume(),
+      bridge.getBrightness(),
+    ]);
+    return {
+      platform: process.platform,
+      autostart,
+      settings,
+      media,
+      volume,
+      brightness,
+      notifications: notificationsHistory,
+    };
+  });
+
+  ipcMain.handle('settings:save', (_e, patch: Partial<AuraSettings>) => {
+    const merged = { ...settings, ...patch };
+    settings = {
+      ...merged,
+      enabledPages: sanitizeEnabledPages(merged.enabledPages),
+      knownPages: [...ALL_NOTCH_PAGES],
+    };
+    saveSettingsToDisk(settings);
+    if (patch.enabledPages && tray) {
+      tray.setContextMenu(buildTrayMenu());
+    }
+    broadcast('event:settings', settings);
+    return settings;
+  });
+
+  ipcMain.on('settings:open', (_e, section?: string) => {
+    openSettingsWindow(section || 'general');
+  });
+
+  ipcMain.on('settings:close', () => {
+    settingsWindow?.close();
+  });
+
+  ipcMain.on('notch:geometry', (_e, w: number, h: number, keepOpen: boolean) => {
+    keepOpenLock = keepOpen;
+    if (isExpanded) {
+      if (w < expandedNotchW - 20) {
+        prevExpandedW = expandedNotchW;
+        widthShrinkGraceUntil = Date.now() + 1800;
+      }
+      if (h < expandedNotchH - 12) {
+        prevExpandedH = expandedNotchH;
+        heightShrinkGraceUntil = Date.now() + 1400;
+      }
+      expandedNotchW = w;
+      expandedNotchH = h;
+    } else {
+      const changed = closedNotchW !== w || closedNotchH !== h;
+      closedNotchW = w;
+      closedNotchH = h;
+      // Only tighten ShapeInput once settled (never while mid-shrink!)
+      if (changed && shrinkTimer === null && process.platform === 'linux') {
+        syncInputRegion();
+      }
+    }
+  });
+
+  ipcMain.on('notch:pointer', (_e, inside: boolean) => {
+    pointerInNotchWindow = inside;
+    if (inside) wakeCursorLoop();
+  });
+
+  ipcMain.on('notch:request-expand', (_e, nextExpanded: boolean, focusWin = false) => {
+    setExpandedState(nextExpanded, focusWin);
+    if (nextExpanded) wakeCursorLoop();
+  });
+
+  ipcMain.handle(
+    'media:control',
+    async (_e, action: 'play-pause' | 'next' | 'previous' | 'seek', value?: number) => {
+      if (!bridge) return;
+      await bridge.mediaControl(action, value);
+      const updated = await bridge.getMediaState();
+      broadcast('event:media', updated);
+    },
+  );
+
+  ipcMain.handle('volume:set', async (_e, level: number) => {
+    if (!bridge) return { level, muted: false, available: false };
+    return await bridge.setVolume(level);
+  });
+
+  ipcMain.handle('volume:toggle-mute', async () => {
+    if (!bridge) return { level: 50, muted: false, available: false };
+    return await bridge.toggleMute();
+  });
+
+  ipcMain.handle('brightness:set', async (_e, level: number) => {
+    if (!bridge) return { level, available: false };
+    return await bridge.setBrightness(level);
+  });
+
+  ipcMain.handle('system:stats', async () => {
+    if (!bridge) {
+      return {
+        cpuPct: 0,
+        ramPct: 0,
+        ramUsedGb: 0,
+        ramTotalGb: 0,
+        batteryPct: null,
+        batteryCharging: false,
+        micMuted: false,
+        micAvailable: false,
+      };
+    }
+    return await bridge.getSystemStats();
+  });
+
+  ipcMain.handle('mic:toggle-mute', async () => {
+    if (!bridge) return { muted: false, available: false };
+    return await bridge.toggleMicMute();
+  });
+
+  ipcMain.handle('control:get', async () => {
+    const awake =
+      keepAwakeBlockerId !== null && powerSaveBlocker.isStarted(keepAwakeBlockerId);
+    if (!bridge) {
+      return {
+        wifiEnabled: false,
+        wifiAvailable: false,
+        wifiSsid: '',
+        bluetoothEnabled: false,
+        bluetoothAvailable: false,
+        bluetoothDevice: '',
+        powerProfile: null,
+        keepAwake: awake,
+      };
+    }
+    return await bridge.getControlCenterState(awake);
+  });
+
+  ipcMain.handle('control:toggle-wifi', async () => {
+    const awake =
+      keepAwakeBlockerId !== null && powerSaveBlocker.isStarted(keepAwakeBlockerId);
+    if (!bridge) {
+      return {
+        wifiEnabled: false,
+        wifiAvailable: false,
+        wifiSsid: '',
+        bluetoothEnabled: false,
+        bluetoothAvailable: false,
+        bluetoothDevice: '',
+        powerProfile: null,
+        keepAwake: awake,
+      };
+    }
+    return await bridge.toggleWifi(awake);
+  });
+
+  ipcMain.handle('control:toggle-bt', async () => {
+    const awake =
+      keepAwakeBlockerId !== null && powerSaveBlocker.isStarted(keepAwakeBlockerId);
+    if (!bridge) {
+      return {
+        wifiEnabled: false,
+        wifiAvailable: false,
+        wifiSsid: '',
+        bluetoothEnabled: false,
+        bluetoothAvailable: false,
+        bluetoothDevice: '',
+        powerProfile: null,
+        keepAwake: awake,
+      };
+    }
+    return await bridge.toggleBluetooth(awake);
+  });
+
+  ipcMain.handle('control:cycle-power', async () => {
+    const awake =
+      keepAwakeBlockerId !== null && powerSaveBlocker.isStarted(keepAwakeBlockerId);
+    if (!bridge) {
+      return {
+        wifiEnabled: false,
+        wifiAvailable: false,
+        wifiSsid: '',
+        bluetoothEnabled: false,
+        bluetoothAvailable: false,
+        bluetoothDevice: '',
+        powerProfile: null,
+        keepAwake: awake,
+      };
+    }
+    return await bridge.cyclePowerProfile(awake);
+  });
+
+  ipcMain.handle('control:toggle-awake', () => {
+    if (keepAwakeBlockerId !== null && powerSaveBlocker.isStarted(keepAwakeBlockerId)) {
+      powerSaveBlocker.stop(keepAwakeBlockerId);
+      keepAwakeBlockerId = null;
+      return false;
+    }
+    keepAwakeBlockerId = powerSaveBlocker.start('prevent-display-sleep');
+    return true;
+  });
+
+  ipcMain.on('control:screenshot', () => {
+    setExpandedState(false);
+    setTimeout(() => bridge?.takeScreenshot(), 240);
+  });
+
+  ipcMain.on('control:lock', () => {
+    setExpandedState(false);
+    setTimeout(() => bridge?.lockScreen(), 120);
+  });
+
+  ipcMain.handle(
+    'web:lyrics',
+    async (_e, title: string, artist: string, album: string, durationSec: number) => {
+      return await fetchLyrics(title, artist, album, durationSec);
+    },
+  );
+
+  // File Shelf IPC
+  ipcMain.handle('shelf:pick', async () => {
+    keepOpenLock = true;
+    const res = await dialog.showOpenDialog({
+      properties: ['openFile', 'multiSelections'],
+      title: 'Agregar archivos',
+    });
+    keepOpenLock = false;
+    if (res.canceled) return [];
+    const items: ShelfFile[] = [];
+    for (const filePath of res.filePaths) {
+      try {
+        const st = fs.statSync(filePath);
+        items.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: path.basename(filePath),
+          path: filePath,
+          size: st.size,
+          addedAt: Date.now(),
+        });
+      } catch {
+        // ignore unreadable
+      }
+    }
+    return items;
+  });
+
+  ipcMain.handle('shelf:open', async (_e, filePath: string) => {
+    if (filePath && fs.existsSync(filePath)) {
+      await shell.openPath(filePath);
+    }
+  });
+
+  ipcMain.handle('shelf:copy', async (_e, filePath: string) => {
+    if (filePath) clipboard.writeText(filePath);
+  });
+
+  ipcMain.on('shelf:drag', (event, filePath: string) => {
+    if (!filePath || !fs.existsSync(filePath)) return;
+    event.sender.startDrag({
+      file: filePath,
+      icon: createTrayIcon(),
+    });
+  });
+
+  ipcMain.handle('notify:test', async (_e, title: string, body: string) => {
+    const payload: DesktopNotification = {
+      id: `local-${Date.now()}`,
+      appName: 'Aura Island',
+      title,
+      body,
+      timestamp: Date.now(),
+      read: false,
+    };
+    notificationsHistory = [payload, ...notificationsHistory].slice(0, 40);
+    triggerTransientHud(3200);
+    broadcast('event:notification', payload);
+    broadcast('event:notifications-list', notificationsHistory);
+    if (Notification.isSupported()) {
+      new Notification({ title, body, silent: true }).show();
+    }
+  });
+
+  ipcMain.on('notify:dismiss', (_e, id: string) => {
+    notificationsHistory = notificationsHistory.filter((n) => n.id !== id);
+    broadcast('event:notifications-list', notificationsHistory);
+  });
+
+  ipcMain.on('notify:mark-read', () => {
+    let changed = false;
+    notificationsHistory = notificationsHistory.map((n) => {
+      if (!n.read) {
+        changed = true;
+        return { ...n, read: true };
+      }
+      return n;
+    });
+    if (changed) broadcast('event:notifications-list', notificationsHistory);
+  });
+
+  ipcMain.on('notify:clear', () => {
+    notificationsHistory = [];
+    broadcast('event:notifications-list', notificationsHistory);
+  });
+
+  ipcMain.on('app:quit', () => {
+    isQuitting = true;
+    app.quit();
+  });
+}
+
+app.whenReady().then(async () => {
+  settings = loadSettingsFromDisk();
+  registerIpc();
+  createNotchWindow();
+  createTray();
+  startCursorHoverLoop();
+
+  bridge = new SystemBridge(resolveHelpersDir());
+  const emitBatteryEvent = (ev: import('../src/shared/types').BatteryEvent) => {
+    triggerTransientHud(3000);
+    broadcast('event:battery', ev);
+  };
+
+  await bridge.startWatchers({
+    onMedia: (media) => broadcast('event:media', media),
+    onVolume: (volume) => {
+      triggerTransientHud(1900);
+      broadcast('event:volume', volume);
+    },
+    onBrightness: (brightness) => {
+      triggerTransientHud(1900);
+      broadcast('event:brightness', brightness);
+    },
+    onNotification: (notif) => {
+      notificationsHistory = [notif, ...notificationsHistory].slice(0, 40);
+      triggerTransientHud(3400);
+      broadcast('event:notification', notif);
+      broadcast('event:notifications-list', notificationsHistory);
+    },
+    onBattery: emitBatteryEvent,
+  });
+
+  // Instant OS-level AC / Battery events (0ms on Windows WM_POWERBROADCAST + backup on Linux)
+  powerMonitor.on('on-ac', () => {
+    void bridge?.notifyPowerSourceChanged(true, emitBatteryEvent);
+  });
+  powerMonitor.on('on-battery', () => {
+    void bridge?.notifyPowerSourceChanged(false, emitBatteryEvent);
+  });
+
+  globalShortcut.register('CommandOrControl+Alt+Space', () => {
+    if (!notchWindow || notchWindow.isDestroyed()) return;
+    if (!notchWindow.isVisible()) notchWindow.showInactive();
+    setExpandedState(!isExpanded, true);
+  });
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+});
+
+app.on('will-quit', () => {
+  if (cursorTimer) clearTimeout(cursorTimer);
+  if (shrinkTimer) clearTimeout(shrinkTimer);
+  if (hudTimer) clearTimeout(hudTimer);
+  if (keepAwakeBlockerId !== null && powerSaveBlocker.isStarted(keepAwakeBlockerId)) {
+    powerSaveBlocker.stop(keepAwakeBlockerId);
+    keepAwakeBlockerId = null;
+  }
+  try {
+    inputShapeProc?.kill();
+  } catch {}
+  globalShortcut.unregisterAll();
+  bridge?.stop();
+});
+
+app.on('window-all-closed', () => {
+  if (isQuitting) app.quit();
+});

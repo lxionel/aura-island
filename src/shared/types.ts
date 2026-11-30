@@ -171,6 +171,34 @@ export interface AuraSettings {
   firstRunDone?: boolean;
 }
 
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'error';
+
+export type UpdateInstallMode = 'nsis' | 'portable' | 'appimage' | 'package' | 'manual';
+
+export interface UpdateState {
+  currentVersion: string;
+  phase: UpdatePhase;
+  latestVersion: string;
+  releaseName: string;
+  releaseUrl: string;
+  notes: string;
+  assetName: string;
+  assetSizeBytes: number;
+  progressPct: number;
+  downloadedPath: string;
+  installMode: UpdateInstallMode;
+  error: string;
+  checkedAt: number;
+}
+
 export interface SystemSnapshot {
   platform: string;
   autostart: boolean;
@@ -179,6 +207,7 @@ export interface SystemSnapshot {
   volume: VolumeState;
   brightness: BrightnessState;
   notifications: DesktopNotification[];
+  update?: UpdateState;
 }
 
 export interface AuraAPI {
@@ -223,6 +252,13 @@ export interface AuraAPI {
   clearNotifications: () => void;
   quitApp: () => void;
 
+  // Built-in auto-updater
+  getUpdateState: () => Promise<UpdateState>;
+  checkForUpdates: () => Promise<UpdateState>;
+  downloadUpdate: () => Promise<UpdateState>;
+  installUpdate: () => Promise<boolean>;
+  openReleasePage: () => void;
+
   // Events
   onExpandedChange: (cb: (expanded: boolean) => void) => () => void;
   onSettingsChange: (cb: (settings: AuraSettings) => void) => () => void;
@@ -234,6 +270,7 @@ export interface AuraAPI {
   onNotificationsList: (cb: (list: DesktopNotification[]) => void) => () => void;
   onBatteryEvent: (cb: (ev: BatteryEvent) => void) => () => void;
   onOpenPage: (cb: (page: NotchPage) => void) => () => void;
+  onUpdateState: (cb: (state: UpdateState) => void) => () => void;
 }
 
 declare global {

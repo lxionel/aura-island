@@ -2,14 +2,18 @@ import React, { useEffect, useState } from 'react';
 import {
   Bell,
   CalendarDays,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Download,
+  ExternalLink,
   Inbox,
   Info,
   LayoutGrid,
   ListChecks,
   Music,
   Power,
+  RefreshCw,
   RotateCcw,
   Settings,
   SlidersHorizontal,
@@ -27,6 +31,7 @@ import {
   type DesktopNotification,
   type NotchPage,
   type NotchScale,
+  type UpdateState,
   type VolumeState,
 } from '../shared/types';
 
@@ -137,6 +142,7 @@ export const SettingsWindowApp: React.FC = () => {
   const [notifications, setNotifications] = useState<DesktopNotification[]>([]);
   const [volume, setVolume] = useState<VolumeState>({ level: 50, muted: false, available: true });
   const [brightness, setBrightness] = useState<BrightnessState>({ level: 70, available: true });
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
 
   useEffect(() => {
     if (!window.auraAPI) return;
@@ -147,6 +153,10 @@ export const SettingsWindowApp: React.FC = () => {
       setNotifications(snap.notifications || []);
       setVolume(snap.volume);
       setBrightness(snap.brightness);
+      if (snap.update) setUpdateState(snap.update);
+    });
+    window.auraAPI.getUpdateState?.().then((u) => {
+      if (u) setUpdateState(u);
     });
 
     const unsubs = [
@@ -157,6 +167,9 @@ export const SettingsWindowApp: React.FC = () => {
       window.auraAPI.onNotificationsList((list) => setNotifications(list)),
       window.auraAPI.onVolumeUpdate((v) => setVolume(v)),
       window.auraAPI.onBrightnessUpdate((b) => setBrightness(b)),
+      ...(window.auraAPI.onUpdateState
+        ? [window.auraAPI.onUpdateState((u) => setUpdateState(u))]
+        : []),
     ];
     return () => unsubs.forEach((u) => u());
   }, []);
@@ -218,6 +231,10 @@ export const SettingsWindowApp: React.FC = () => {
                   <Icon className="w-3.5 h-3.5" />
                 </span>
                 <span className="truncate">{item.label}</span>
+                {item.id === 'general' &&
+                  (updateState?.phase === 'available' || updateState?.phase === 'downloaded') && (
+                    <span className="ml-auto w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                  )}
               </button>
             );
           })}
@@ -264,6 +281,144 @@ export const SettingsWindowApp: React.FC = () => {
                           }}
                         />,
                       )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[11px] font-medium text-white/45 mb-1.5 px-1">
+                      Actualizaciones
+                    </div>
+                    <div className="rounded-xl bg-white/[0.04] border border-white/[0.06] px-4 py-3 space-y-2.5">
+                      {(() => {
+                        const up = updateState;
+                        const phase = up?.phase || 'idle';
+                        const curVer = up?.currentVersion || '2.0.3';
+                        const nextVer = up?.latestVersion || '';
+                        const sizeMb =
+                          up && up.assetSizeBytes > 0
+                            ? `${(up.assetSizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                            : '';
+
+                        const titleText =
+                          phase === 'checking'
+                            ? 'Buscando actualizaciones…'
+                            : phase === 'available'
+                              ? `Nueva versión v${nextVer} disponible`
+                              : phase === 'downloading'
+                                ? `Descargando v${nextVer}… ${up?.progressPct ?? 0}%`
+                                : phase === 'downloaded'
+                                  ? `v${nextVer} lista para instalar`
+                                  : phase === 'installing'
+                                    ? 'Aplicando actualización…'
+                                    : phase === 'up-to-date'
+                                      ? `Estás al día (v${curVer})`
+                                      : phase === 'error'
+                                        ? 'Error al buscar actualizaciones'
+                                        : `Aura Island v${curVer}`;
+
+                        const subText =
+                          phase === 'available'
+                            ? `${up?.assetName || 'Instalador'}${sizeMb ? ` · ${sizeMb}` : ''}`
+                            : phase === 'downloaded'
+                              ? up?.installMode === 'nsis' || up?.installMode === 'appimage'
+                                ? 'Se actualizará y reiniciará automáticamente.'
+                                : up?.installMode === 'package'
+                                  ? 'Se abrirá el instalador del sistema para completar.'
+                                  : 'Descargada en tu carpeta Descargas.'
+                              : phase === 'error'
+                                ? up?.error || 'Revisa tu conexión a internet.'
+                                : 'Comprueba automáticamente nuevas versiones en GitHub.';
+
+                        const installLabel =
+                          up?.installMode === 'nsis' || up?.installMode === 'appimage'
+                            ? 'Instalar y reiniciar'
+                            : up?.installMode === 'package'
+                              ? 'Abrir instalador'
+                              : 'Ver en carpeta';
+
+                        return (
+                          <>
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="text-[13px] font-medium text-white flex items-center gap-1.5">
+                                  {phase === 'up-to-date' && (
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                  )}
+                                  <span className="truncate">{titleText}</span>
+                                </div>
+                                <div className="text-[11px] text-white/45 mt-0.5 truncate">
+                                  {subText}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {(phase === 'available' || phase === 'downloaded') && (
+                                  <button
+                                    type="button"
+                                    onClick={() => window.auraAPI?.openReleasePage()}
+                                    title="Ver cambios en GitHub"
+                                    className="p-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-white/70 hover:text-white cursor-pointer transition"
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+
+                                {phase === 'available' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void window.auraAPI?.downloadUpdate()}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11.5px] font-semibold bg-white text-black hover:bg-white/90 cursor-pointer transition"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    Actualizar
+                                  </button>
+                                ) : phase === 'downloaded' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void window.auraAPI?.installUpdate()}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11.5px] font-semibold bg-emerald-500 text-black hover:bg-emerald-400 cursor-pointer transition"
+                                  >
+                                    {installLabel}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      phase === 'checking' ||
+                                      phase === 'downloading' ||
+                                      phase === 'installing'
+                                    }
+                                    onClick={() => void window.auraAPI?.checkForUpdates()}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11.5px] font-medium bg-white/[0.08] hover:bg-white/[0.15] text-white disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition"
+                                  >
+                                    <RefreshCw
+                                      className={`w-3.5 h-3.5 ${
+                                        phase === 'checking' || phase === 'installing'
+                                          ? 'animate-spin'
+                                          : ''
+                                      }`}
+                                    />
+                                    {phase === 'downloading'
+                                      ? `${up?.progressPct ?? 0}%`
+                                      : phase === 'checking'
+                                        ? 'Buscando'
+                                        : 'Buscar'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {phase === 'downloading' && (
+                              <div className="w-full h-1.5 rounded-full bg-white/[0.1] overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-white transition-all duration-150"
+                                  style={{ width: `${Math.max(3, up?.progressPct ?? 0)}%` }}
+                                />
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -697,7 +852,9 @@ export const SettingsWindowApp: React.FC = () => {
                       <Inbox className="w-5 h-5 text-sky-400" />
                     </div>
                     <div>
-                      <div className="text-sm font-bold text-white">Aura Island v2.0</div>
+                      <div className="text-sm font-bold text-white">
+                        Aura Island v{updateState?.currentVersion || '2.0.3'}
+                      </div>
                       <div className="text-[11px] text-white/50">
                         Isla dinámica de código abierto · Licencia MIT · Linux y Windows
                       </div>

@@ -7,6 +7,7 @@ import type {
   DesktopNotification,
   MediaInfo,
   NotchPage,
+  UpdateState,
   VolumeState,
 } from '../src/shared/types';
 
@@ -57,6 +58,12 @@ const api: AuraAPI = {
   clearNotifications: () => ipcRenderer.send('notify:clear'),
   quitApp: () => ipcRenderer.send('app:quit'),
 
+  getUpdateState: () => ipcRenderer.invoke('update:get-state'),
+  checkForUpdates: () => ipcRenderer.invoke('update:check'),
+  downloadUpdate: () => ipcRenderer.invoke('update:download'),
+  installUpdate: () => ipcRenderer.invoke('update:install'),
+  openReleasePage: () => ipcRenderer.send('update:open-release'),
+
   onExpandedChange: (cb) => subscribe('event:expanded', cb),
   onSettingsChange: (cb) => subscribe('event:settings', cb),
   onSettingsSection: (cb) => subscribe('event:settings-section', cb),
@@ -70,6 +77,7 @@ const api: AuraAPI = {
     subscribe('event:notifications-list', cb),
   onBatteryEvent: (cb: (ev: BatteryEvent) => void) => subscribe('event:battery', cb),
   onOpenPage: (cb: (page: NotchPage) => void) => subscribe('event:open-page', cb),
+  onUpdateState: (cb: (state: UpdateState) => void) => subscribe('event:update-state', cb),
 };
 
 contextBridge.exposeInMainWorld('auraAPI', api);

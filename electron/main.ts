@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SystemBridge } from './services/systemBridge';
+import { AppUpdater } from './services/updater';
 import { fetchLyrics } from './services/webServices';
 import {
   ALL_NOTCH_PAGES,
@@ -90,6 +91,8 @@ let notchWindow: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let bridge: SystemBridge | null = null;
+let updater: AppUpdater | null = null;
+let lastTrayUpdatePhase = '';
 let inputShapeProc: ChildProcess | null = null;
 let isQuitting = false;
 let keepAwakeBlockerId: number | null = null;
@@ -843,6 +846,22 @@ function buildTrayMenu() {
     { type: 'separator' },
     { label: 'Personalizar pestañas…', click: () => openSettingsWindow('tabs') },
     { label: 'Configuración…', click: () => openSettingsWindow('general') },
+    (() => {
+      const up = updater?.getState();
+      if (up && (up.phase === 'available' || up.phase === 'downloaded') && up.latestVersion) {
+        return {
+          label: `Actualizar a v${up.latestVersion}…`,
+          click: () => openSettingsWindow('general'),
+        };
+      }
+      return {
+        label: 'Buscar actualizaciones…',
+        click: () => {
+          openSettingsWindow('general');
+          void updater?.check(false);
+        },
+      };
+    })(),
     {
       label: 'Mostrar / Ocultar isla',
       click: () => {
@@ -897,6 +916,7 @@ function registerIpc() {
         volume: { level: 50, muted: false, available: false },
         brightness: { level: 75, available: false },
         notifications: notificationsHistory,
+        update: updater?.getState(),
       };
     }
     const [media, volume, brightness] = await Promise.all([
@@ -912,6 +932,7 @@ function registerIpc() {
       volume,
       brightness,
       notifications: notificationsHistory,
+      update: updater?.getState(),
     };
   });
 
@@ -1206,6 +1227,12 @@ function registerIpc() {
     isQuitting = true;
     app.quit();
   });
+
+  ipcMain.handle('update:get-state', () => updater?.getState() ?? null);
+  ipcMain.handle('update:check', async () => (updater ? updater.check(false) : null));
+  ipcMain.handle('update:download', async () => (updater ? updater.download() : null));
+  ipcMain.handle('update:install', async () => (updater ? updater.install() : false));
+  ipcMain.on('update:open-release', () => updater?.openReleasePage());
 }
 
 app.whenReady().then(async () => {
@@ -1220,10 +1247,38 @@ app.whenReady().then(async () => {
   // Ensure KDE Plasma (Wayland/X11) exact-title KWin rule before creating the overlay window
   await ensureKdeKwinRule();
 
+  updater = new AppUpdater({
+    onChange: (state) => {
+      broadcast('event:update-state', state);
+      if (state.phase !== lastTrayUpdatePhase) {
+        lastTrayUpdatePhase = state.phase;
+        tray?.setContextMenu(buildTrayMenu());
+      }
+    },
+    onNotifyAvailable: (state) => {
+      const notif: DesktopNotification = {
+        id: `update-${state.latestVersion}-${Date.now()}`,
+        appName: 'Aura Island',
+        title: `Nueva actualización v${state.latestVersion}`,
+        body: 'Abre Configuración → General para actualizar en un clic.',
+        timestamp: Date.now(),
+        read: false,
+      };
+      notificationsHistory = [notif, ...notificationsHistory].slice(0, 40);
+      triggerTransientHud(4200);
+      broadcast('event:notification', notif);
+      broadcast('event:notifications-list', notificationsHistory);
+    },
+    onBeforeQuitForInstall: () => {
+      isQuitting = true;
+    },
+  });
+
   registerIpc();
   createNotchWindow();
   createTray();
   startCursorHoverLoop();
+  updater.startAutoSchedule();
 
   bridge = new SystemBridge(resolveHelpersDir());
   const emitBatteryEvent = (ev: import('../src/shared/types').BatteryEvent) => {
@@ -1281,6 +1336,7 @@ app.on('will-quit', () => {
     inputShapeProc?.kill();
   } catch {}
   globalShortcut.unregisterAll();
+  updater?.stop();
   bridge?.stop();
 });
 

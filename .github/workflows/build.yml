@@ -6,6 +6,9 @@ on:
       - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
@@ -29,6 +32,10 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Install RPM packaging tool (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y rpm
+
       - name: Install dependencies
         run: npm install
 
@@ -44,3 +51,39 @@ jobs:
             release/*.deb
             release/*.rpm
             release/*.exe
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -lh release-assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Aura Island ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body: |
+            ## Aura Island ${{ github.ref_name }}
+
+            Isla dinámica multiplataforma para **Windows 10/11** y **Linux**.
+
+            ### Descargas rápidas
+            - **Windows (Instalador):** `Aura Island Setup *.exe`
+            - **Windows (Portable, sin instalar):** `Aura Island *.exe`
+            - **Linux universal:** `Aura Island-*.AppImage` (dale permisos de ejecución y ábrelo)
+            - **Ubuntu / Debian / Mint:** `aura-island_*_amd64.deb`
+            - **Fedora / openSUSE / RHEL:** `aura-island-*.x86_64.rpm`
+
+            > **Beta abierta:** Si encuentras algún fallo en Windows o en tu distro de Linux (escalado de pantalla, música, brillo, Wi-Fi/Bluetooth, batería), abre un reporte en la pestaña **Issues** indicando tu sistema operativo y captura de pantalla.
+          files: release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -2,6 +2,15 @@
   "name": "aura-island",
   "version": "2.0.0",
   "description": "Isla dinámica multiplataforma (Linux y Windows) de código abierto",
+  "author": {
+    "name": "Lionel",
+    "email": "lxionel@users.noreply.github.com"
+  },
+  "homepage": "https://github.com/lxionel/aura-island",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lxionel/aura-island.git"
+  },
   "license": "MIT",
   "main": "dist-electron/main.cjs",
   "scripts": {
@@ -10,8 +19,8 @@
     "build:electron": "esbuild electron/main.ts electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outdir=dist-electron --out-extension:.js=.cjs",
     "build": "npm run build:ui && npm run build:electron",
     "start": "npm run build && electron .",
-    "dist:linux": "npm run build && electron-builder --linux AppImage deb rpm",
-    "dist:win": "npm run build && electron-builder --win nsis portable"
+    "dist:linux": "npm run build && electron-builder --linux AppImage deb rpm --publish never",
+    "dist:win": "npm run build && electron-builder --win nsis portable --publish never"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",

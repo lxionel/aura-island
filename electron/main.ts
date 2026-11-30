@@ -56,9 +56,20 @@ const isDev = !app.isPackaged && !!process.env.VITE_DEV_SERVER_URL;
 // Eliminates the XWayland left-jump completely. Input click-through is handled via ShapeInput.
 const FIXED_WIN = { width: 612, height: 260 };
 
+const DEFAULT_ENABLED_PAGES: NotchPage[] = [
+  'music',
+  'control',
+  'system',
+  'notifications',
+  'pomodoro',
+  'calendar',
+  'shelf',
+  'todo',
+];
+
 const DEFAULT_SETTINGS: AuraSettings = {
   size: 'auto',
-  minimalNotch: false,
+  minimalNotch: true,
   mascotEyes: false,
   showDateAndTime: true,
   reminderSounds: true,
@@ -70,8 +81,9 @@ const DEFAULT_SETTINGS: AuraSettings = {
   pomodoroShortMin: 5,
   pomodoroLongMin: 15,
   pomodoroRounds: 4,
-  enabledPages: [...ALL_NOTCH_PAGES],
+  enabledPages: [...DEFAULT_ENABLED_PAGES],
   knownPages: [...ALL_NOTCH_PAGES],
+  firstRunDone: false,
 };
 
 let notchWindow: BrowserWindow | null = null;
@@ -123,9 +135,12 @@ function getSettingsFilePath(): string {
   return path.join(app.getPath('userData'), 'aura-settings-v4.json');
 }
 
-function loadSettingsFromDisk(): AuraSettings {
+function loadSettingsFromDisk(): { settings: AuraSettings; isFirstRun: boolean } {
+  const settingsPath = getSettingsFilePath();
+  const fileExists = fs.existsSync(settingsPath);
   try {
-    const raw = fs.readFileSync(getSettingsFilePath(), 'utf8');
+    if (!fileExists) throw new Error('missing');
+    const raw = fs.readFileSync(settingsPath, 'utf8');
     const parsed = JSON.parse(raw);
     const merged = { ...DEFAULT_SETTINGS, ...parsed };
     const migratedPages = migrateEnabledPages(parsed.enabledPages, parsed.knownPages);
@@ -133,25 +148,31 @@ function loadSettingsFromDisk(): AuraSettings {
       ...merged,
       enabledPages: migratedPages,
       knownPages: [...ALL_NOTCH_PAGES],
+      firstRunDone: true,
     };
     if (
       JSON.stringify(parsed.enabledPages) !== JSON.stringify(migratedPages) ||
-      JSON.stringify(parsed.knownPages) !== JSON.stringify(ALL_NOTCH_PAGES)
+      JSON.stringify(parsed.knownPages) !== JSON.stringify(ALL_NOTCH_PAGES) ||
+      parsed.firstRunDone !== true
     ) {
       saveSettingsToDisk(next);
     }
-    return next;
+    return { settings: next, isFirstRun: false };
   } catch {
-    return {
+    const fresh: AuraSettings = {
       ...DEFAULT_SETTINGS,
-      enabledPages: [...ALL_NOTCH_PAGES],
+      enabledPages: [...DEFAULT_ENABLED_PAGES],
       knownPages: [...ALL_NOTCH_PAGES],
+      firstRunDone: true,
     };
+    saveSettingsToDisk(fresh);
+    return { settings: fresh, isFirstRun: !fileExists };
   }
 }
 
 function saveSettingsToDisk(next: AuraSettings) {
   try {
+    fs.mkdirSync(path.dirname(getSettingsFilePath()), { recursive: true });
     fs.writeFileSync(getSettingsFilePath(), JSON.stringify(next, null, 2), 'utf8');
   } catch {
     // ignore
@@ -162,6 +183,167 @@ function resolveHelpersDir(): string {
   if (app.isPackaged) return path.join(process.resourcesPath, 'helpers');
   const candidate = path.join(__dirname, '..', 'electron', 'helpers');
   return fs.existsSync(candidate) ? candidate : path.join(process.cwd(), 'electron', 'helpers');
+}
+
+function resolveAppIcon(): Electron.NativeImage | undefined {
+  const candidates = [
+    path.join(__dirname, '..', 'build', 'icon.png'),
+    path.join(process.cwd(), 'build', 'icon.png'),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        const img = nativeImage.createFromPath(p);
+        if (!img.isEmpty()) return img;
+      }
+    } catch {
+      // try next
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Automatically ensures the exact-title KWin window rule exists on KDE Plasma (Wayland/X11)
+ * so new Linux KDE users get always-on-top, borderless, taskbar-hidden Aura Island on first launch.
+ */
+async function ensureKdeKwinRule(): Promise<void> {
+  if (process.platform !== 'linux') return;
+  const desktop = `${process.env.XDG_CURRENT_DESKTOP || ''} ${process.env.DESKTOP_SESSION || ''}`.toLowerCase();
+  if (!desktop.includes('kde') && !desktop.includes('plasma')) return;
+
+  const RULE_ID = 'aura-island-overlay-rule';
+  const rulesPath = path.join(os.homedir(), '.config', 'kwinrulesrc');
+
+  try {
+    const existingText = fs.existsSync(rulesPath) ? fs.readFileSync(rulesPath, 'utf8') : '';
+
+    // Parse INI cleanly preserving all existing sections and entries
+    const sections: Array<{ name: string; lines: string[] }> = [];
+    let current: { name: string; lines: string[] } | null = null;
+    for (const rawLine of existingText.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      const match = trimmed.match(/^\[(.+)\]$/);
+      if (match) {
+        current = { name: match[1], lines: [] };
+        sections.push(current);
+      } else if (current) {
+        if (trimmed.length > 0) current.lines.push(rawLine);
+      }
+    }
+
+    const general = sections.find((s) => s.name === 'General');
+    const rulesLine = general?.lines.find((l) => /^rules\s*=/.test(l.trim()));
+    const currentRuleIds = rulesLine
+      ? rulesLine
+          .replace(/^rules\s*=\s*/, '')
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean)
+      : [];
+
+    // Already configured cleanly? Exit immediately (<1ms, zero writes)
+    const alreadyActive = sections.some((s) => {
+      if (!currentRuleIds.includes(s.name)) return false;
+      const body = s.lines.join('\n');
+      return (
+        /(?:^|\n)title\s*=\s*Aura Island(?:\n|$)/.test(body) &&
+        /(?:^|\n)above\s*=\s*true(?:\n|$)/.test(body) &&
+        /(?:^|\n)noborder\s*=\s*true(?:\n|$)/.test(body)
+      );
+    });
+    if (alreadyActive) return;
+
+    // Collect any legacy rule section IDs (except General and our own ID)
+    const orderedIds = [...currentRuleIds];
+    if (orderedIds.length === 0) {
+      for (const s of sections) {
+        if (s.name !== 'General' && s.name !== RULE_ID && !orderedIds.includes(s.name)) {
+          orderedIds.push(s.name);
+        }
+      }
+    }
+    if (!orderedIds.includes(RULE_ID)) orderedIds.push(RULE_ID);
+
+    const newGeneralLines = [
+      `count=${orderedIds.length}`,
+      `rules=${orderedIds.join(',')}`,
+    ];
+    if (general) {
+      // Preserve any unrelated keys in [General] except stale count/rules/Order
+      const extraGeneral = general.lines.filter(
+        (l) => !/^(count|rules|Order)\s*=/.test(l.trim()),
+      );
+      general.lines = [...newGeneralLines, ...extraGeneral];
+    } else {
+      sections.unshift({ name: 'General', lines: newGeneralLines });
+    }
+
+    const auraRuleLines = [
+      'Description=Aura Island Always On Top',
+      'above=true',
+      'aboverule=2',
+      'noborder=true',
+      'noborderrule=2',
+      'skippager=true',
+      'skippagerrule=2',
+      'skipswitcher=true',
+      'skipswitcherrule=2',
+      'skiptaskbar=true',
+      'skiptaskbarrule=2',
+      'title=Aura Island',
+      'titlematch=1',
+    ];
+    const existingRuleSection = sections.find((s) => s.name === RULE_ID);
+    if (existingRuleSection) {
+      existingRuleSection.lines = auraRuleLines;
+    } else {
+      sections.push({ name: RULE_ID, lines: auraRuleLines });
+    }
+
+    const serialized =
+      sections.map((s) => `[${s.name}]\n${s.lines.join('\n')}`).join('\n\n') + '\n';
+    fs.mkdirSync(path.dirname(rulesPath), { recursive: true });
+    fs.writeFileSync(rulesPath, serialized, 'utf8');
+
+    // Ask KWin to reload rules immediately (non-fatal, capped at 300ms)
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const timer = setTimeout(finish, 300);
+      const tryCmd = (cmds: string[]) => {
+        const cmd = cmds[0];
+        if (!cmd) {
+          clearTimeout(timer);
+          finish();
+          return;
+        }
+        try {
+          const proc = spawn(cmd, ['org.kde.KWin', '/KWin', 'reconfigure'], {
+            stdio: 'ignore',
+          });
+          proc.on('error', () => tryCmd(cmds.slice(1)));
+          proc.on('exit', (code) => {
+            if (code === 0) {
+              clearTimeout(timer);
+              finish();
+            } else {
+              tryCmd(cmds.slice(1));
+            }
+          });
+        } catch {
+          tryCmd(cmds.slice(1));
+        }
+      };
+      tryCmd(['qdbus6', 'qdbus-qt6', 'qdbus']);
+    });
+  } catch {
+    // Non-fatal: app still launches normally
+  }
 }
 
 function getLinuxAutostartPath(): string {
@@ -183,19 +365,36 @@ function setAutostartEnabled(enabled: boolean): boolean {
     try {
       if (enabled) {
         fs.mkdirSync(path.dirname(filePath), { recursive: true });
-        const execCmd = app.isPackaged
-          ? `"${process.execPath}"`
-          : `"${path.join(process.cwd(), 'scripts', 'launch-aura.sh')}"`;
+        const appPath = app.getAppPath();
+        let execCmd: string;
+        let pathLine = '';
+        if (app.isPackaged) {
+          if (process.env.APPIMAGE) {
+            execCmd = `"${process.env.APPIMAGE}"`;
+          } else if (
+            fs.existsSync('/usr/bin/aura-island') &&
+            process.execPath.includes('Aura Island')
+          ) {
+            execCmd = '/usr/bin/aura-island';
+          } else {
+            execCmd = `"${process.execPath}"`;
+          }
+        } else {
+          execCmd = `"${process.execPath}" "${appPath}"`;
+          pathLine = `Path=${appPath}\n`;
+        }
         fs.writeFileSync(
           filePath,
           `[Desktop Entry]
 Type=Application
 Name=Aura Island
-Comment=Dynamic Island for Linux and Windows
-Exec=${execCmd}
+Comment=Isla dinámica multiplataforma para Linux y Windows
+${pathLine}Exec=${execCmd}
+Icon=aura-island
 Terminal=false
 X-GNOME-Autostart-enabled=true
 Categories=Utility;
+StartupNotify=false
 `,
           'utf8',
         );
@@ -464,6 +663,7 @@ function createNotchWindow() {
 
   notchWindow = new BrowserWindow({
     title: 'Aura Island',
+    icon: resolveAppIcon(),
     width: FIXED_WIN.width,
     height: FIXED_WIN.height,
     x: startX,
@@ -545,6 +745,7 @@ function openSettingsWindow(section = 'general') {
 
   settingsWindow = new BrowserWindow({
     title: 'Aura Island Settings',
+    icon: resolveAppIcon(),
     width: 650,
     height: 510,
     minWidth: 580,
@@ -991,7 +1192,17 @@ function registerIpc() {
 }
 
 app.whenReady().then(async () => {
-  settings = loadSettingsFromDisk();
+  const loaded = loadSettingsFromDisk();
+  settings = loaded.settings;
+
+  // First-launch onboarding for packaged builds: enable autostart once (user can disable anytime in Settings)
+  if (loaded.isFirstRun && app.isPackaged && !getAutostartEnabled()) {
+    setAutostartEnabled(true);
+  }
+
+  // Ensure KDE Plasma (Wayland/X11) exact-title KWin rule before creating the overlay window
+  await ensureKdeKwinRule();
+
   registerIpc();
   createNotchWindow();
   createTray();

@@ -27,11 +27,22 @@ Isla dinámica **multiplataforma (Linux y Windows)** de código abierto (licenci
   - Ventana de **Configuración** independiente con sección **Pestañas** para activar, ocultar y reordenar cualquier módulo.
   - Atajo global **`Ctrl + Alt + Espacio`** y menú en la bandeja del sistema.
 
+## Descarga directa (Windows y Linux)
+
+Descarga el instalador listo para tu sistema desde la página de **[Releases](https://github.com/lxionel/aura-island/releases)**:
+
+- **Windows 10/11:** `Aura Island Setup *.exe` (instalador) o `Aura Island *.exe` (portable, sin instalar).
+- **Linux universal:** `Aura Island-*.AppImage`.
+- **Ubuntu / Debian / Mint:** `aura-island_*_amd64.deb`.
+- **Fedora / openSUSE / RHEL:** `aura-island-*.x86_64.rpm`.
+
+Al abrir la app instalada por primera vez, se activa automáticamente el inicio con el sistema (puedes apagarlo en cualquier momento desde *Configuración*) y en **KDE Plasma (Wayland/X11)** se configura automáticamente la regla de ventana siempre encima.
+
 ## Compatibilidad
 
 | Plataforma | Soporte | Notas |
 | --- | --- | --- |
-| **Linux (KDE Plasma 6 / GNOME / X11 / Wayland)** | Completo | Requiere Python 3 + `dbus` (preinstalado en la mayoría de distros), PipeWire/PulseAudio (`wpctl`/`pactl`), `nmcli` (Wi-Fi) y `bluetoothctl` (Bluetooth). En KDE Plasma Wayland se recomienda añadir una regla de ventana "Mantener encima" para el título exacto `Aura Island`. |
+| **Linux (KDE Plasma 6 / GNOME / X11 / Wayland)** | Completo | Requiere Python 3 + `dbus` (preinstalado en la mayoría de distros), PipeWire/PulseAudio (`wpctl`/`pactl`), `nmcli` (Wi-Fi) y `bluetoothctl` (Bluetooth). En KDE Plasma Wayland la regla de ventana "Mantener encima" para `Aura Island` se aplica automáticamente en el primer arranque. |
 | **Windows 10 / 11** | Completo (sin notificaciones del sistema) | Música (SMTC), volumen, brillo, batería, micrófono, Wi-Fi, Bluetooth, pantalla activa, captura y bloqueo funcionan de forma nativa vía PowerShell/WinRT. *Nota:* La lectura de notificaciones externas de otras apps de Windows requiere un paquete firmado MSIX, por lo que en Windows las notificaciones externas del Centro de Actividades no se interceptan automáticamente. |
 
 ## Ejecutar desde el código fuente

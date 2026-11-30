@@ -168,6 +168,7 @@ export interface AuraSettings {
   pomodoroRounds: number;
   enabledPages: NotchPage[];
   knownPages?: NotchPage[];
+  firstRunDone?: boolean;
 }
 
 export interface SystemSnapshot {

@@ -1,6 +1,6 @@
 {
   "name": "aura-island",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Isla dinámica multiplataforma (Linux y Windows) de código abierto",
   "author": {
     "name": "Lionel",
@@ -52,6 +52,7 @@
       "dist/**/*",
       "dist-electron/**/*",
       "electron/helpers/**/*",
+      "build/icon.png",
       "package.json"
     ],
     "extraResources": [
@@ -61,6 +62,7 @@
       }
     ],
     "linux": {
+      "icon": "build/icons",
       "target": [
         "AppImage",
         "deb",
@@ -69,6 +71,7 @@
       "category": "Utility"
     },
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         "nsis",
         "portable"
@@ -76,7 +79,9 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico"
     }
   }
 }

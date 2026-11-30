@@ -44,6 +44,7 @@ export class SystemBridge {
   private watchers: ChildProcess[] = [];
   private timers: NodeJS.Timeout[] = [];
   private imageCache = new Map<string, string>();
+  private fallbackArtCache = new Map<string, string>();
   private lastVolumeKey = '';
   private lastMuted = false;
   private lastBrightnessLevel = -1;
@@ -396,6 +397,47 @@ export class SystemBridge {
     }
   }
 
+  private async fetchFallbackAlbumArt(title: string, artist: string): Promise<string> {
+    const cleanTitle = (title || '')
+      .replace(/\s*[\[(](?:official|video|audio|lyric|lyrics|hd|4k|remaster|feat\.|ft\.)[^)\]]*[\])]/gi, '')
+      .trim();
+    const cleanArtist = (artist || '').split(',')[0].split(' - ')[0].trim();
+    if (!cleanTitle) return '';
+
+    const key = `${cleanTitle}|${cleanArtist}`.toLowerCase();
+    if (this.fallbackArtCache.has(key)) {
+      return this.fallbackArtCache.get(key) || '';
+    }
+
+    const remember = (val: string) => {
+      if (this.fallbackArtCache.size > 60) {
+        const firstKey = this.fallbackArtCache.keys().next().value;
+        if (firstKey) this.fallbackArtCache.delete(firstKey);
+      }
+      this.fallbackArtCache.set(key, val);
+      return val;
+    };
+
+    try {
+      const term = encodeURIComponent(cleanArtist ? `${cleanArtist} ${cleanTitle}` : cleanTitle);
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 2800);
+      const res = await fetch(`https://itunes.apple.com/search?term=${term}&entity=song&limit=1`, {
+        signal: controller.signal,
+      });
+      clearTimeout(t);
+      if (!res.ok) return remember('');
+      const json = (await res.json()) as { results?: Array<{ artworkUrl100?: string }> };
+      const rawUrl = json?.results?.[0]?.artworkUrl100;
+      if (!rawUrl) return remember('');
+      const hiResUrl = rawUrl.replace(/\d+x\d+bb/, '300x300bb');
+      const inlined = await this.inlineRemoteImage(hiResUrl);
+      return remember(inlined || '');
+    } catch {
+      return remember('');
+    }
+  }
+
   async getMediaState(): Promise<MediaInfo> {
     try {
       let raw = '';
@@ -417,6 +459,8 @@ export class SystemBridge {
       const parsed = JSON.parse(raw) as MediaInfo;
       if (parsed.artUrl && parsed.artUrl.startsWith('http')) {
         parsed.artUrl = await this.inlineRemoteImage(parsed.artUrl);
+      } else if (!parsed.artUrl && parsed.active && parsed.title) {
+        parsed.artUrl = await this.fetchFallbackAlbumArt(parsed.title, parsed.artist);
       }
       return parsed;
     } catch {
@@ -1082,7 +1126,7 @@ export class SystemBridge {
       this.mediaPollBusy = true;
       try {
         const m = await this.getMediaState();
-        const key = `${m.active}|${m.status}|${m.title}|${m.artist}|${Math.floor(m.positionSec)}`;
+        const key = `${m.active}|${m.status}|${m.title}|${m.artist}|${Math.floor(m.positionSec)}|${m.artUrl ? m.artUrl.length : 0}`;
         if (key !== this.lastMediaKey) {
           this.lastMediaKey = key;
           callbacks.onMedia(m);

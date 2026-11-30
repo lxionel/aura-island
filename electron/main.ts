@@ -416,6 +416,10 @@ StartupNotify=false
 }
 
 function createTrayIcon() {
+  if (process.platform === 'win32') {
+    const appIcon = resolveAppIcon();
+    if (appIcon) return appIcon.resize({ width: 16, height: 16 });
+  }
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
     <rect x="2" y="6" width="20" height="12" rx="6" fill="#000000" stroke="#38bdf8" stroke-width="1.6"/>
     <circle cx="8" cy="12" r="2.2" fill="#38bdf8"/>
@@ -669,8 +673,14 @@ function createNotchWindow() {
     x: startX,
     y: display.bounds.y,
     frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
     transparent: true,
     backgroundColor: '#00000000',
+    ...(process.platform === 'win32'
+      ? { backgroundMaterial: 'none' as const, type: 'toolbar' }
+      : {}),
     alwaysOnTop: true,
     skipTaskbar: true,
     resizable: false,
@@ -689,8 +699,11 @@ function createNotchWindow() {
     },
   });
 
+  notchWindow.setMenu(null);
   notchWindow.setAlwaysOnTop(true, 'screen-saver');
-  notchWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  if (process.platform !== 'win32') {
+    notchWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  }
 
   if (process.platform !== 'linux') {
     notchWindow.setIgnoreMouseEvents(true, { forward: true });
@@ -751,8 +764,10 @@ function openSettingsWindow(section = 'general') {
     minWidth: 580,
     minHeight: 440,
     frame: false,
+    autoHideMenuBar: true,
     transparent: true,
     backgroundColor: '#00000000',
+    ...(process.platform === 'win32' ? { backgroundMaterial: 'none' as const } : {}),
     resizable: true,
     center: true,
     show: false,
@@ -763,6 +778,8 @@ function openSettingsWindow(section = 'general') {
       sandbox: false,
     },
   });
+
+  settingsWindow.setMenu(null);
 
   settingsWindow.once('ready-to-show', () => {
     settingsWindow?.show();

@@ -44,11 +44,11 @@ function hslToRgb(h: number, s: number, l: number): [number, number, number] {
   ];
 }
 
-/** Boosts a hue into vivid luminous OLED glow range (never muddy gray/brown/olive on #000). */
-function boostForOledGlow(h: number, s: number, l: number): [number, number, number] {
-  const vividS = Math.min(1.0, Math.max(0.84, s * 1.38 + 0.18));
-  const vividL = Math.min(0.64, Math.max(0.53, l * 0.55 + 0.30));
-  return hslToRgb(h, vividS, vividL);
+/** Refines a hue into a rich, pure OLED jewel tone (vivid & clean on #000, never muddy nor garish neon). */
+function refineForOledAura(h: number, s: number, l: number): [number, number, number] {
+  const cleanS = Math.min(0.86, Math.max(0.62, s * 1.15 + 0.08));
+  const cleanL = Math.min(0.54, Math.max(0.42, l * 0.45 + 0.24));
+  return hslToRgb(h, cleanS, cleanL);
 }
 
 /**
@@ -119,16 +119,17 @@ export function extractAccentPalette(imageUrl: string): Promise<AccentPalette> {
         };
 
         const [h1, s1, l1] = bucketHsl(bestIdx);
-        const primary = boostForOledGlow(h1, s1, l1);
+        const primary = refineForOledAura(h1, s1, l1);
 
-        // Look for a strong distinct secondary hue (>= 40 deg away) for rich 2-tone aura
+        // Prefer a cohesive analogous secondary hue (24–75 deg away) for sleek Apple Music harmony
+        // instead of clashing opposite rainbow hues
         let secIdx = -1;
         let secScore = 0;
         for (let i = 0; i < BUCKETS; i++) {
-          if (score[i] < bestScore * 0.24) continue;
+          if (score[i] < bestScore * 0.28) continue;
           const [hi] = bucketHsl(i);
           const diff = Math.min(Math.abs(hi - h1), 360 - Math.abs(hi - h1));
-          if (diff >= 40 && score[i] > secScore) {
+          if (diff >= 24 && diff <= 75 && score[i] > secScore) {
             secScore = score[i];
             secIdx = i;
           }
@@ -136,8 +137,8 @@ export function extractAccentPalette(imageUrl: string): Promise<AccentPalette> {
 
         const secondary =
           secIdx >= 0
-            ? boostForOledGlow(...bucketHsl(secIdx))
-            : boostForOledGlow(h1 + 28, Math.min(1, s1 + 0.08), Math.min(0.65, l1 + 0.05));
+            ? refineForOledAura(...bucketHsl(secIdx))
+            : refineForOledAura(h1 + 22, Math.min(0.84, s1 + 0.04), Math.max(0.38, l1 - 0.04));
 
         resolve({ primary, secondary });
       } catch {

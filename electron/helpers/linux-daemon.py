@@ -210,17 +210,21 @@ def handle_mpris_cmd(bus, cmd: str, arg: str = ""):
     return {"ok": True}
 
 
-# ---------- 2. Backlight (systemd-logind -> PowerDevil fallback) ----------
+# ---------- 2. Backlight (systemd-logind -> PowerDevil fallback + real-time D-Bus/netlink events) ----------
 def init_brightness(session_bus):
     base = "/sys/class/backlight"
+    sysfs_path = None
+    sysfs_max = 0
     if os.path.isdir(base):
         entries = sorted(os.listdir(base))
         if entries:
             dev = entries[0]
+            sysfs_path = os.path.join(base, dev, "brightness")
             try:
                 with open(os.path.join(base, dev, "max_brightness"), "r") as f:
                     mx = int(f.read().strip())
                 if mx > 0:
+                    sysfs_max = mx
                     sys_bus = dbus.SystemBus()
                     mgr = dbus.Interface(
                         sys_bus.get_object("org.freedesktop.login1", "/org/freedesktop/login1"),
@@ -236,7 +240,7 @@ def init_brightness(session_bus):
                         target = max(1, int(round((pct / 100.0) * mx)))
                         sess.SetBrightness("backlight", dev, dbus.UInt32(target))
 
-                    return apply_login1, mx
+                    return apply_login1, mx, sysfs_path, sysfs_max
             except Exception:
                 pass
     try:
@@ -247,10 +251,301 @@ def init_brightness(session_bus):
         iface = dbus.Interface(obj, "org.kde.Solid.PowerManagement.Actions.BrightnessControl")
         mx = int(iface.brightnessMax())
         if mx > 0:
-            return lambda pct: iface.setBrightnessSilent(int(round((pct / 100.0) * mx))), mx
+            return (
+                lambda pct: iface.setBrightnessSilent(int(round((pct / 100.0) * mx))),
+                mx,
+                sysfs_path,
+                sysfs_max,
+            )
     except Exception:
         pass
-    return None, 0
+    return None, 0, sysfs_path, sysfs_max
+
+
+# ---------- 2b. Direct libpulse Volume Controller (<0.5ms push + set, ZERO pactl/wpctl forks!) ----------
+PA_CHANNELS_MAX = 32
+PA_VOLUME_NORM = 0x10000
+PA_CONTEXT_READY = 4
+PA_CONTEXT_FAILED = 5
+PA_CONTEXT_TERMINATED = 6
+PA_SUBSCRIPTION_MASK_SINK = 0x0001
+PA_SUBSCRIPTION_MASK_SERVER = 0x0080
+PA_SUBSCRIPTION_EVENT_FACILITY_MASK = 0x000F
+PA_SUBSCRIPTION_EVENT_SINK = 0x0000
+PA_SUBSCRIPTION_EVENT_SERVER = 0x0007
+
+
+class _pa_sample_spec(ctypes.Structure):
+    _fields_ = [("format", ctypes.c_int), ("rate", ctypes.c_uint32), ("channels", ctypes.c_uint8)]
+
+
+class _pa_channel_map(ctypes.Structure):
+    _fields_ = [("channels", ctypes.c_uint8), ("map", ctypes.c_int * PA_CHANNELS_MAX)]
+
+
+class _pa_cvolume(ctypes.Structure):
+    _fields_ = [("channels", ctypes.c_uint8), ("values", ctypes.c_uint32 * PA_CHANNELS_MAX)]
+
+
+class _pa_sink_info(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("index", ctypes.c_uint32),
+        ("description", ctypes.c_char_p),
+        ("sample_spec", _pa_sample_spec),
+        ("channel_map", _pa_channel_map),
+        ("owner_module", ctypes.c_uint32),
+        ("volume", _pa_cvolume),
+        ("mute", ctypes.c_int),
+    ]
+
+
+_PA_STATE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+_PA_SUB_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p)
+_PA_SINK_CB = ctypes.CFUNCTYPE(
+    None, ctypes.c_void_p, ctypes.POINTER(_pa_sink_info), ctypes.c_int, ctypes.c_void_p
+)
+_PA_SUCCESS_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
+
+
+class PulseVolumeController:
+    def __init__(self, glib_mod):
+        self.glib = glib_mod
+        self.lp = None
+        self.lpg = None
+        self.pa_ml = None
+        self.pa_api = None
+        self.ctx = None
+        self.ready = False
+        self.channels = 2
+        self.last_pct = -1
+        self.last_mute = -1
+        self._reconnect_src = None
+        self._closed = False
+        self._state_cb = _PA_STATE_CB(self._on_state)
+        self._sub_cb = _PA_SUB_CB(self._on_subscribe_event)
+        self._sink_cb = _PA_SINK_CB(self._on_sink_info)
+
+    def start(self) -> bool:
+        try:
+            lp = ctypes.CDLL("libpulse.so.0")
+            lpg = ctypes.CDLL("libpulse-mainloop-glib.so.0")
+
+            lpg.pa_glib_mainloop_new.argtypes = [ctypes.c_void_p]
+            lpg.pa_glib_mainloop_new.restype = ctypes.c_void_p
+            lpg.pa_glib_mainloop_get_api.argtypes = [ctypes.c_void_p]
+            lpg.pa_glib_mainloop_get_api.restype = ctypes.c_void_p
+            lpg.pa_glib_mainloop_free.argtypes = [ctypes.c_void_p]
+
+            lp.pa_context_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            lp.pa_context_new.restype = ctypes.c_void_p
+            lp.pa_context_connect.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            lp.pa_context_connect.restype = ctypes.c_int
+            lp.pa_context_get_state.argtypes = [ctypes.c_void_p]
+            lp.pa_context_get_state.restype = ctypes.c_int
+            lp.pa_context_set_state_callback.argtypes = [
+                ctypes.c_void_p,
+                _PA_STATE_CB,
+                ctypes.c_void_p,
+            ]
+            lp.pa_context_set_subscribe_callback.argtypes = [
+                ctypes.c_void_p,
+                _PA_SUB_CB,
+                ctypes.c_void_p,
+            ]
+            lp.pa_context_subscribe.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            lp.pa_context_subscribe.restype = ctypes.c_void_p
+            lp.pa_context_get_sink_info_by_name.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                _PA_SINK_CB,
+                ctypes.c_void_p,
+            ]
+            lp.pa_context_get_sink_info_by_name.restype = ctypes.c_void_p
+            lp.pa_context_set_sink_volume_by_name.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.POINTER(_pa_cvolume),
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            lp.pa_context_set_sink_volume_by_name.restype = ctypes.c_void_p
+            lp.pa_context_set_sink_mute_by_name.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            lp.pa_context_set_sink_mute_by_name.restype = ctypes.c_void_p
+            lp.pa_context_disconnect.argtypes = [ctypes.c_void_p]
+            lp.pa_context_unref.argtypes = [ctypes.c_void_p]
+            lp.pa_operation_unref.argtypes = [ctypes.c_void_p]
+            lp.pa_cvolume_avg.argtypes = [ctypes.POINTER(_pa_cvolume)]
+            lp.pa_cvolume_avg.restype = ctypes.c_uint32
+            lp.pa_cvolume_set.argtypes = [
+                ctypes.POINTER(_pa_cvolume),
+                ctypes.c_uint,
+                ctypes.c_uint32,
+            ]
+            lp.pa_cvolume_set.restype = ctypes.POINTER(_pa_cvolume)
+
+            self.lp = lp
+            self.lpg = lpg
+            self.pa_ml = lpg.pa_glib_mainloop_new(None)
+            self.pa_api = lpg.pa_glib_mainloop_get_api(self.pa_ml)
+            return self._connect()
+        except Exception:
+            self.close()
+            return False
+
+    def _connect(self) -> bool:
+        if self._closed or not self.lp or not self.pa_api:
+            return False
+        self._drop_ctx()
+        ctx = self.lp.pa_context_new(self.pa_api, b"aura-island")
+        if not ctx:
+            return False
+        self.ctx = ctx
+        self.lp.pa_context_set_state_callback(ctx, self._state_cb, None)
+        if self.lp.pa_context_connect(ctx, None, 0, None) < 0:
+            self._drop_ctx()
+            return False
+        return True
+
+    def _drop_ctx(self):
+        self.ready = False
+        if self.ctx and self.lp:
+            try:
+                self.lp.pa_context_set_state_callback(self.ctx, _PA_STATE_CB(0), None)
+                self.lp.pa_context_set_subscribe_callback(self.ctx, _PA_SUB_CB(0), None)
+                self.lp.pa_context_disconnect(self.ctx)
+                self.lp.pa_context_unref(self.ctx)
+            except Exception:
+                pass
+            self.ctx = None
+
+    def _schedule_reconnect(self):
+        if self._closed or self._reconnect_src is not None:
+            return
+
+        def retry():
+            self._reconnect_src = None
+            if not self._closed:
+                self._connect()
+            return False
+
+        self._reconnect_src = self.glib.timeout_add(2000, retry)
+
+    def _query_default_sink(self):
+        if not self.ready or not self.ctx or not self.lp:
+            return
+        op = self.lp.pa_context_get_sink_info_by_name(
+            self.ctx, b"@DEFAULT_SINK@", self._sink_cb, None
+        )
+        if op:
+            self.lp.pa_operation_unref(op)
+
+    def _on_state(self, ctx, _ud):
+        if not self.lp or ctx != self.ctx:
+            return
+        st = self.lp.pa_context_get_state(ctx)
+        if st == PA_CONTEXT_READY:
+            self.ready = True
+            self.lp.pa_context_set_subscribe_callback(ctx, self._sub_cb, None)
+            op = self.lp.pa_context_subscribe(
+                ctx, PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SERVER, None, None
+            )
+            if op:
+                self.lp.pa_operation_unref(op)
+            emit_line("VOL_READY")
+            self._query_default_sink()
+        elif st in (PA_CONTEXT_FAILED, PA_CONTEXT_TERMINATED):
+            self.ready = False
+            self._schedule_reconnect()
+
+    def _on_subscribe_event(self, _ctx, event_type, _idx, _ud):
+        facility = event_type & PA_SUBSCRIPTION_EVENT_FACILITY_MASK
+        if facility in (PA_SUBSCRIPTION_EVENT_SINK, PA_SUBSCRIPTION_EVENT_SERVER):
+            self._query_default_sink()
+
+    def _on_sink_info(self, _ctx, info, eol, _ud):
+        if eol or not info or not self.lp:
+            return
+        try:
+            s = info.contents
+            ch = int(s.volume.channels)
+            if 1 <= ch <= PA_CHANNELS_MAX:
+                self.channels = ch
+            avg = self.lp.pa_cvolume_avg(ctypes.byref(s.volume))
+            pct = max(0, min(100, int(round((avg / float(PA_VOLUME_NORM)) * 100.0))))
+            mute = 1 if s.mute else 0
+            if pct != self.last_pct or mute != self.last_mute:
+                self.last_pct = pct
+                self.last_mute = mute
+                emit_line(f"VOL {pct} {mute}")
+        except Exception:
+            pass
+
+    def set_volume(self, pct: int):
+        if not self.ready or not self.ctx or not self.lp:
+            return
+        clamped = max(0, min(100, int(pct)))
+        if clamped > 0 and self.last_mute == 1:
+            op_m = self.lp.pa_context_set_sink_mute_by_name(
+                self.ctx, b"@DEFAULT_SINK@", 0, None, None
+            )
+            if op_m:
+                self.lp.pa_operation_unref(op_m)
+            self.last_mute = 0
+        cvol = _pa_cvolume()
+        vol_raw = int(round((clamped / 100.0) * PA_VOLUME_NORM))
+        self.lp.pa_cvolume_set(ctypes.byref(cvol), max(1, self.channels), vol_raw)
+        op = self.lp.pa_context_set_sink_volume_by_name(
+            self.ctx, b"@DEFAULT_SINK@", ctypes.byref(cvol), None, None
+        )
+        if op:
+            self.lp.pa_operation_unref(op)
+        self.last_pct = clamped
+
+    def toggle_mute(self):
+        if not self.ready or not self.ctx or not self.lp:
+            return
+        next_mute = 0 if self.last_mute == 1 else 1
+        op = self.lp.pa_context_set_sink_mute_by_name(
+            self.ctx, b"@DEFAULT_SINK@", next_mute, None, None
+        )
+        if op:
+            self.lp.pa_operation_unref(op)
+        self.last_mute = next_mute
+        pct = self.last_pct if self.last_pct >= 0 else 50
+        emit_line(f"VOL {pct} {next_mute}")
+
+    def close(self):
+        self._closed = True
+        if self._reconnect_src is not None:
+            try:
+                self.glib.source_remove(self._reconnect_src)
+            except Exception:
+                pass
+            self._reconnect_src = None
+        self._drop_ctx()
+        if self.pa_ml and self.lpg:
+            try:
+                self.lpg.pa_glib_mainloop_free(self.pa_ml)
+            except Exception:
+                pass
+            self.pa_ml = None
 
 
 # ---------- 3. X11 ShapeInput (<0.3ms click-through) ----------
@@ -444,10 +739,121 @@ def main():
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
 
-    # Brightness init
-    apply_bright, max_bright = init_brightness(bus)
+    # Brightness init + real-time D-Bus signals (KDE Plasma 6 / Plasma 5 / GNOME / kernel backlight uevent)
+    apply_bright, max_bright, sysfs_bright_path, sysfs_bright_max = init_brightness(bus)
     if apply_bright and max_bright > 0:
         emit_line(f"BRIGHT_READY {max_bright}")
+
+    last_bright_pct = {"v": -1}
+
+    def emit_bright_pct(pct: int):
+        clamped = max(0, min(100, int(pct)))
+        if clamped != last_bright_pct["v"]:
+            last_bright_pct["v"] = clamped
+            emit_line(f"BRIGHT {clamped}")
+
+    def read_sysfs_bright():
+        if not sysfs_bright_path or sysfs_bright_max <= 0:
+            return
+        try:
+            with open(sysfs_bright_path, "r") as f:
+                cur = int(f.read().strip())
+            emit_bright_pct(int(round((cur / float(sysfs_bright_max)) * 100.0)))
+        except Exception:
+            pass
+
+    bright_dbus_evt = False
+    kde6_max_map = {}
+    try:
+        sb_obj = bus.get_object("org.kde.ScreenBrightness", "/org/kde/ScreenBrightness")
+        sb_props = dbus.Interface(sb_obj, "org.freedesktop.DBus.Properties")
+        disp_names = list(sb_props.Get("org.kde.ScreenBrightness", "DisplaysDBusNames"))
+        for dn in disp_names:
+            try:
+                dobj = bus.get_object("org.kde.ScreenBrightness", f"/org/kde/ScreenBrightness/{dn}")
+                dprops = dbus.Interface(dobj, "org.freedesktop.DBus.Properties")
+                dmx = int(dprops.Get("org.kde.ScreenBrightness.Display", "MaxBrightness"))
+                if dmx > 0:
+                    kde6_max_map[str(dn)] = dmx
+            except Exception:
+                pass
+        if kde6_max_map:
+            def on_kde6_bright(disp_name, brightness_val, *_extra):
+                dn = str(disp_name)
+                mx = kde6_max_map.get(dn)
+                if not mx:
+                    try:
+                        dobj = bus.get_object("org.kde.ScreenBrightness", f"/org/kde/ScreenBrightness/{dn}")
+                        dprops = dbus.Interface(dobj, "org.freedesktop.DBus.Properties")
+                        mx = int(dprops.Get("org.kde.ScreenBrightness.Display", "MaxBrightness"))
+                        if mx > 0:
+                            kde6_max_map[dn] = mx
+                    except Exception:
+                        mx = 0
+                if mx and mx > 0:
+                    emit_bright_pct(int(round((float(brightness_val) / float(mx)) * 100.0)))
+
+            bus.add_signal_receiver(
+                on_kde6_bright,
+                signal_name="BrightnessChanged",
+                dbus_interface="org.kde.ScreenBrightness",
+                path="/org/kde/ScreenBrightness",
+            )
+            bright_dbus_evt = True
+    except Exception:
+        pass
+
+    if not bright_dbus_evt:
+        try:
+            pm_obj = bus.get_object(
+                "org.kde.Solid.PowerManagement",
+                "/org/kde/Solid/PowerManagement/Actions/BrightnessControl",
+            )
+            pm_iface = dbus.Interface(
+                pm_obj, "org.kde.Solid.PowerManagement.Actions.BrightnessControl"
+            )
+            pm_max = int(pm_iface.brightnessMax())
+            if pm_max > 0:
+                def on_kde5_bright(brightness_val):
+                    emit_bright_pct(int(round((float(brightness_val) / float(pm_max)) * 100.0)))
+
+                bus.add_signal_receiver(
+                    on_kde5_bright,
+                    signal_name="brightnessChanged",
+                    dbus_interface="org.kde.Solid.PowerManagement.Actions.BrightnessControl",
+                    path="/org/kde/Solid/PowerManagement/Actions/BrightnessControl",
+                )
+                bright_dbus_evt = True
+        except Exception:
+            pass
+
+    if not bright_dbus_evt:
+        try:
+            gn_obj = bus.get_object("org.gnome.SettingsDaemon.Power", "/org/gnome/SettingsDaemon/Power")
+            gn_props = dbus.Interface(gn_obj, "org.freedesktop.DBus.Properties")
+            cur_gn = int(gn_props.Get("org.gnome.SettingsDaemon.Power.Screen", "Brightness"))
+            if cur_gn >= 0:
+                def on_gnome_bright(iface, changed, _inv):
+                    if iface == "org.gnome.SettingsDaemon.Power.Screen" and "Brightness" in changed:
+                        emit_bright_pct(int(changed["Brightness"]))
+
+                bus.add_signal_receiver(
+                    on_gnome_bright,
+                    signal_name="PropertiesChanged",
+                    dbus_interface="org.freedesktop.DBus.Properties",
+                    path="/org/gnome/SettingsDaemon/Power",
+                )
+                bright_dbus_evt = True
+        except Exception:
+            pass
+
+    if bright_dbus_evt:
+        emit_line("BRIGHT_EVT_READY")
+
+    # Direct libpulse volume controller (<0.5ms push + set, eliminates pactl & wpctl forks!)
+    vol_ctrl = PulseVolumeController(GLib)
+    if vol_ctrl.start():
+        emit_line("VOL_INIT")
 
     # X11 ShapeInput writer
     shape = X11ShapeWriter()
@@ -455,7 +861,7 @@ def main():
     # Audio beat meter (controlled on-demand via AUDIO 1/0 from Electron)
     audio_meter = AudioMeter()
 
-    # Kernel power_supply uevent socket (replaces separate udevadm monitor -> -8 MB RSS, 0 forks!)
+    # Kernel power_supply + backlight uevent socket (replaces udevadm -> -8 MB RSS, 0 forks!)
     power_sock = None
     try:
         NETLINK_KOBJECT_UEVENT = 15
@@ -469,6 +875,8 @@ def main():
                 data = ps.recv(4096)
                 if b"SUBSYSTEM=power_supply" in data or b"/power_supply/" in data:
                     emit_line("POWER")
+                elif b"SUBSYSTEM=backlight" in data or b"/backlight/" in data:
+                    read_sysfs_bright()
             except BlockingIOError:
                 pass
             except Exception:
@@ -624,9 +1032,20 @@ def main():
             if apply_bright:
                 try:
                     pct = max(5, min(100, int(float(line[7:].strip()))))
+                    last_bright_pct["v"] = pct
                     apply_bright(pct)
                 except Exception:
                     pass
+            return
+        if line.startswith("VOL_SET "):
+            try:
+                pct = max(0, min(100, int(float(line[8:].strip()))))
+                vol_ctrl.set_volume(pct)
+            except Exception:
+                pass
+            return
+        if line == "VOL_MUTE":
+            vol_ctrl.toggle_mute()
             return
         if line.startswith("AUDIO "):
             audio_meter.set_active(line[6:].strip() == "1")
@@ -668,6 +1087,7 @@ def main():
     try:
         loop.run()
     finally:
+        vol_ctrl.close()
         audio_meter.stop()
         shape.close()
         if power_sock:

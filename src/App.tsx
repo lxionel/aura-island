@@ -215,10 +215,14 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, []);
 
-  // Show HUD helper
+  // Show HUD helper (preserves object identity while stepping volume/brightness -> zero animation restart!)
   const showHud = useCallback(
     (kind: HudOverlayKind, notif?: DesktopNotification, battery?: BatteryEvent) => {
-      setHud({ kind, notif, battery, id: Date.now() });
+      setHud((prev) =>
+        (kind === 'volume' || kind === 'brightness') && prev?.kind === kind
+          ? prev
+          : { kind, notif, battery, id: Date.now() },
+      );
       if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
       hudTimerRef.current = window.setTimeout(
         () => setHud(null),
@@ -595,12 +599,12 @@ export const App: React.FC = () => {
 
   const handleVolumeChange = useCallback((level: number) => {
     const clamped = Math.min(100, Math.max(0, Math.round(level)));
-    localVolUntilRef.current = Date.now() + 700;
+    localVolUntilRef.current = Date.now() + 220;
     setVolume((prev) => ({ ...prev, level: clamped, muted: clamped === 0 }));
 
     const t = volThrottleRef.current;
     const nowTs = Date.now();
-    const wait = 65 - (nowTs - t.lastSent);
+    const wait = 16 - (nowTs - t.lastSent);
     if (wait <= 0) {
       t.lastSent = nowTs;
       t.pending = null;
@@ -626,19 +630,19 @@ export const App: React.FC = () => {
   }, []);
 
   const handleToggleMute = async () => {
-    localVolUntilRef.current = Date.now() + 500;
+    localVolUntilRef.current = Date.now() + 220;
     const updated = await window.auraAPI?.toggleMute();
     if (updated) setVolume(updated);
   };
 
   const handleBrightnessChange = useCallback((level: number) => {
     const clamped = Math.min(100, Math.max(5, Math.round(level)));
-    localBrightUntilRef.current = Date.now() + 750;
+    localBrightUntilRef.current = Date.now() + 240;
     setBrightness((prev) => ({ ...prev, level: clamped }));
 
     const t = brightThrottleRef.current;
     const nowTs = Date.now();
-    const wait = 55 - (nowTs - t.lastSent);
+    const wait = 16 - (nowTs - t.lastSent);
     if (wait <= 0) {
       t.lastSent = nowTs;
       t.pending = null;
@@ -966,12 +970,18 @@ export const App: React.FC = () => {
     s.topen = expanded ? 1 : 0;
 
     // Opening: silky elastic bloom (gentle organic overshoot)
+    // HUD pop: ultra-snappy OSD snap (matches native KDE/Windows/macOS feel!)
     // Closing: CRITICALLY DAMPED (zeta = 1.03 -> mathematically ZERO bounce/vibration!)
     if (expanded) {
       s.kw = 210;
       s.dw = 19.2;
       s.kh = 205;
       s.dh = 19.0;
+    } else if (isHudVisible) {
+      s.kw = 400;
+      s.dw = 35.5;
+      s.kh = 400;
+      s.dh = 35.5;
     } else {
       s.kw = 195;
       s.dw = 28.8;
@@ -1035,7 +1045,7 @@ export const App: React.FC = () => {
       s.last = 0;
       s.raf = requestAnimationFrame(tick);
     }
-  }, [notchW, notchH, expanded, applySpringDom]);
+  }, [notchW, notchH, expanded, isHudVisible, applySpringDom]);
 
   // Cleanup RAF ONLY on real component unmount (and always reset s.raf = 0!)
   useEffect(() => {
@@ -1648,7 +1658,7 @@ export const App: React.FC = () => {
 
           {/* LAYER 2: TRANSIENT HUD PILL (Volume / Brightness / Notification) */}
           {isHudVisible && hud && (
-            <div className="nusa-fade absolute inset-0 z-20 flex items-center gap-2.5 px-3.5">
+            <div className="nusa-hud-pop absolute inset-0 z-20 flex items-center gap-2.5 px-3.5">
               {hud.kind === 'volume' && (
                 <>
                   {volume.muted || volume.level === 0 ? (
@@ -1658,8 +1668,10 @@ export const App: React.FC = () => {
                   )}
                   <div className="flex-1 h-1.5 rounded-full bg-white/20 overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-white transition-all duration-100"
-                      style={{ width: `${volume.muted ? 0 : volume.level}%` }}
+                      className="w-full h-full rounded-full bg-white origin-left transition-transform duration-[40ms] ease-out"
+                      style={{
+                        transform: `scaleX(${(volume.muted ? 0 : volume.level) / 100})`,
+                      }}
                     />
                   </div>
                   <span className="text-[11px] font-bold text-white tabular-nums w-8 text-right">
@@ -1673,8 +1685,10 @@ export const App: React.FC = () => {
                   <Sun className="w-4 h-4 text-amber-400 shrink-0" />
                   <div className="flex-1 h-1.5 rounded-full bg-white/20 overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-amber-400 transition-all duration-100"
-                      style={{ width: `${brightness.level}%` }}
+                      className="w-full h-full rounded-full bg-amber-400 origin-left transition-transform duration-[40ms] ease-out"
+                      style={{
+                        transform: `scaleX(${brightness.level / 100})`,
+                      }}
                     />
                   </div>
                   <span className="text-[11px] font-bold text-white tabular-nums w-8 text-right">

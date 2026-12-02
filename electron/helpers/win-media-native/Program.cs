@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
+using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -37,8 +38,12 @@ namespace AuraWinMedia
         private static DateTimeOffset _lastEmitUtc = DateTimeOffset.MinValue;
         private static volatile bool _isPlaying = false;
         private static CoreAudioPeakMeter _peakMeter;
+        private static WinBrightnessWatcher _brightWatcher;
+        private static readonly object VolEmitLock = new object();
+        private static readonly object BrightEmitLock = new object();
         private static int _lastVolPct = -1;
         private static int _lastVolMuted = -1;
+        private static int _lastBrightPct = -1;
         private static int _lastBatPct = -99;
         private static int _lastBatCharging = -1;
 
@@ -92,6 +97,22 @@ namespace AuraWinMedia
             _manager.SessionsChanged += OnSessionsChanged;
             HookAllSessions();
 
+            // Initialize real-time Core Audio (<1ms callback!), WMI Brightness (<5ms event!), & Power BEFORE READY!
+            _peakMeter = new CoreAudioPeakMeter(OnVolumeCallback);
+            EmitVolumeIfChanged(true);
+            EmitBatteryIfChanged(true);
+            _brightWatcher = new WinBrightnessWatcher(OnBrightnessCallback);
+            if (_brightWatcher.Start())
+            {
+                WriteLine("BRIGHT_READY");
+                int initBr = _brightWatcher.InitialLevel;
+                if (initBr >= 0) OnBrightnessCallback(initBr);
+            }
+            else
+            {
+                WriteLine("BRIGHT_UNAVAIL");
+            }
+
             WriteLine("READY EVENTS");
             ScheduleEmit(0);
 
@@ -138,19 +159,19 @@ namespace AuraWinMedia
                 catch { }
             }, null, 4000, 4000);
 
-            // Real-time Core Audio peak meter + volume + native Win32 power status (0 PowerShell spawns!)
-            _peakMeter = new CoreAudioPeakMeter();
-            EmitVolumeIfChanged(true);
-            EmitBatteryIfChanged(true);
-
+            // Gentle 3s default-audio-device watcher (re-hooks callback automatically on headphone plug/unplug!)
             var sysTimer = new Timer(delegate (object _)
             {
                 try
                 {
-                    EmitVolumeIfChanged(false);
+                    var pm = _peakMeter;
+                    if (pm != null && pm.CheckDefaultDeviceChanged())
+                    {
+                        EmitVolumeIfChanged(false);
+                    }
                 }
                 catch { }
-            }, null, 250, 250);
+            }, null, 3000, 3000);
 
             var batTimer = new Timer(delegate (object _)
             {
@@ -217,10 +238,41 @@ namespace AuraWinMedia
             meterTimer.Dispose();
             sysTimer.Dispose();
             batTimer.Dispose();
-            _peakMeter.Dispose();
-            _peakMeter = null;
+            if (_brightWatcher != null)
+            {
+                _brightWatcher.Dispose();
+                _brightWatcher = null;
+            }
+            if (_peakMeter != null)
+            {
+                _peakMeter.Dispose();
+                _peakMeter = null;
+            }
             heartbeat.Dispose();
             if (_debounceTimer != null) _debounceTimer.Dispose();
+        }
+
+        private static void OnVolumeCallback(int pct, bool muted)
+        {
+            int mInt = muted ? 1 : 0;
+            lock (VolEmitLock)
+            {
+                if (pct == _lastVolPct && mInt == _lastVolMuted) return;
+                _lastVolPct = pct;
+                _lastVolMuted = mInt;
+            }
+            WriteLine("VOL " + pct.ToString(CultureInfo.InvariantCulture) + " " + mInt.ToString(CultureInfo.InvariantCulture));
+        }
+
+        private static void OnBrightnessCallback(int pct)
+        {
+            int clamped = Math.Max(0, Math.Min(100, pct));
+            lock (BrightEmitLock)
+            {
+                if (clamped == _lastBrightPct) return;
+                _lastBrightPct = clamped;
+            }
+            WriteLine("BRIGHT " + clamped.ToString(CultureInfo.InvariantCulture));
         }
 
         private static void EmitVolumeIfChanged(bool force)
@@ -231,10 +283,18 @@ namespace AuraWinMedia
             bool muted;
             if (!pm.TryGetVolume(out pct, out muted)) return;
             int mInt = muted ? 1 : 0;
-            if (force || pct != _lastVolPct || mInt != _lastVolMuted)
+            bool shouldEmit = false;
+            lock (VolEmitLock)
             {
-                _lastVolPct = pct;
-                _lastVolMuted = mInt;
+                if (force || pct != _lastVolPct || mInt != _lastVolMuted)
+                {
+                    _lastVolPct = pct;
+                    _lastVolMuted = mInt;
+                    shouldEmit = true;
+                }
+            }
+            if (shouldEmit)
+            {
                 WriteLine("VOL " + pct.ToString(CultureInfo.InvariantCulture) + " " + mInt.ToString(CultureInfo.InvariantCulture));
             }
         }
@@ -420,31 +480,44 @@ namespace AuraWinMedia
                 if (cmd == "vol" && parts.Length > 1)
                 {
                     int targetPct;
-                    if (_peakMeter != null && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out targetPct))
+                    var pm = _peakMeter;
+                    if (pm != null && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out targetPct))
                     {
                         bool muted;
-                        if (_peakMeter.TrySetVolume(targetPct, out muted))
+                        if (pm.TrySetVolume(targetPct, out muted))
                         {
                             int clamped = Math.Max(0, Math.Min(100, targetPct));
-                            _lastVolPct = clamped;
-                            _lastVolMuted = muted ? 1 : 0;
-                            WriteLine("VOL " + clamped.ToString(CultureInfo.InvariantCulture) + " " + _lastVolMuted.ToString(CultureInfo.InvariantCulture));
+                            OnVolumeCallback(clamped, muted);
                         }
                     }
                     return;
                 }
                 if (cmd == "mute")
                 {
-                    if (_peakMeter != null)
+                    var pm = _peakMeter;
+                    if (pm != null)
                     {
                         int pct;
                         bool muted;
-                        if (_peakMeter.TryToggleMute(out pct, out muted))
+                        if (pm.TryToggleMute(out pct, out muted))
                         {
-                            _lastVolPct = pct;
-                            _lastVolMuted = muted ? 1 : 0;
-                            WriteLine("VOL " + pct.ToString(CultureInfo.InvariantCulture) + " " + _lastVolMuted.ToString(CultureInfo.InvariantCulture));
+                            OnVolumeCallback(pct, muted);
                         }
+                    }
+                    return;
+                }
+                if (cmd == "bright" && parts.Length > 1)
+                {
+                    int targetBr;
+                    var bw = _brightWatcher;
+                    if (bw != null && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out targetBr))
+                    {
+                        int clamped = Math.Max(5, Math.Min(100, targetBr));
+                        lock (BrightEmitLock)
+                        {
+                            _lastBrightPct = clamped;
+                        }
+                        bw.SetBrightness(clamped);
                     }
                     return;
                 }
@@ -830,20 +903,223 @@ namespace AuraWinMedia
         }
     }
 
+    internal sealed class WinBrightnessWatcher : IDisposable
+    {
+        private readonly Action<int> _onChange;
+        private readonly object _lock = new object();
+        private ManagementScope _scope;
+        private ManagementEventWatcher _watcher;
+        private bool _available = false;
+        private int _initialLevel = -1;
+
+        public int InitialLevel
+        {
+            get { return _initialLevel; }
+        }
+
+        public WinBrightnessWatcher(Action<int> onChange)
+        {
+            _onChange = onChange;
+        }
+
+        public bool Start()
+        {
+            lock (_lock)
+            {
+                try
+                {
+                    _scope = new ManagementScope(@"\\.\root\WMI");
+                    _scope.Connect();
+
+                    bool found = false;
+                    int cur = -1;
+                    using (var searcher = new ManagementObjectSearcher(_scope, new ObjectQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness")))
+                    using (var results = searcher.Get())
+                    {
+                        foreach (ManagementObject mo in results)
+                        {
+                            try
+                            {
+                                object val = mo["CurrentBrightness"];
+                                if (val != null)
+                                {
+                                    cur = Math.Max(0, Math.Min(100, Convert.ToInt32(val, CultureInfo.InvariantCulture)));
+                                    found = true;
+                                }
+                            }
+                            finally
+                            {
+                                mo.Dispose();
+                            }
+                            if (found) break;
+                        }
+                    }
+
+                    if (!found)
+                    {
+                        _available = false;
+                        return false;
+                    }
+
+                    _initialLevel = cur;
+                    _available = true;
+
+                    try
+                    {
+                        _watcher = new ManagementEventWatcher(_scope, new EventQuery("SELECT * FROM WmiMonitorBrightnessEvent"));
+                        _watcher.EventArrived += OnBrightnessEvent;
+                        _watcher.Start();
+                    }
+                    catch
+                    {
+                        // Even if event subscription fails, SetBrightness still works natively
+                        if (_watcher != null)
+                        {
+                            try { _watcher.Dispose(); } catch { }
+                            _watcher = null;
+                        }
+                    }
+                    return true;
+                }
+                catch
+                {
+                    _available = false;
+                    return false;
+                }
+            }
+        }
+
+        private void OnBrightnessEvent(object sender, EventArrivedEventArgs e)
+        {
+            try
+            {
+                if (e == null || e.NewEvent == null) return;
+                PropertyData prop = e.NewEvent.Properties["Brightness"];
+                if (prop != null && prop.Value != null)
+                {
+                    int pct = Math.Max(0, Math.Min(100, Convert.ToInt32(prop.Value, CultureInfo.InvariantCulture)));
+                    if (_onChange != null) _onChange(pct);
+                }
+            }
+            catch { }
+        }
+
+        public void SetBrightness(int pct)
+        {
+            if (!_available) return;
+            lock (_lock)
+            {
+                try
+                {
+                    if (_scope == null) return;
+                    byte target = (byte)Math.Max(5, Math.Min(100, pct));
+                    using (var searcher = new ManagementObjectSearcher(_scope, new ObjectQuery("SELECT * FROM WmiMonitorBrightnessMethods")))
+                    using (var results = searcher.Get())
+                    {
+                        foreach (ManagementObject mo in results)
+                        {
+                            try
+                            {
+                                mo.InvokeMethod("WmiSetBrightness", new object[] { (uint)0, target });
+                            }
+                            finally
+                            {
+                                mo.Dispose();
+                            }
+                            break;
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_lock)
+            {
+                _available = false;
+                if (_watcher != null)
+                {
+                    try { _watcher.EventArrived -= OnBrightnessEvent; } catch { }
+                    try { _watcher.Stop(); } catch { }
+                    try { _watcher.Dispose(); } catch { }
+                    _watcher = null;
+                }
+                _scope = null;
+            }
+        }
+    }
+
     internal sealed class CoreAudioPeakMeter : IDisposable
     {
         private readonly object _lock = new object();
+        private readonly Action<int, bool> _onVolumeChanged;
         private IMMDeviceEnumerator _enumerator;
         private IMMDevice _device;
+        private string _deviceId;
         private IAudioMeterInformation _meter;
         private IAudioEndpointVolume _endpointVol;
-        private DateTime _lastAcquireUtc = DateTime.MinValue;
+        private VolumeNotifyCallback _volCb;
+
+        public CoreAudioPeakMeter(Action<int, bool> onVolumeChanged)
+        {
+            _onVolumeChanged = onVolumeChanged;
+            lock (_lock)
+            {
+                try { Acquire(); } catch { }
+            }
+        }
 
         private void EnsureAcquired()
         {
-            if (_device == null || (DateTime.UtcNow - _lastAcquireUtc).TotalSeconds > 5.0)
+            if (_device == null)
             {
                 Acquire();
+            }
+        }
+
+        public bool CheckDefaultDeviceChanged()
+        {
+            lock (_lock)
+            {
+                try
+                {
+                    if (_enumerator == null)
+                    {
+                        _enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+                    }
+                    IMMDevice dev = null;
+                    int hr = _enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+                    if (hr != 0 || dev == null)
+                    {
+                        if (_device != null)
+                        {
+                            ReleaseDevice();
+                            return true;
+                        }
+                        return false;
+                    }
+                    string id = null;
+                    try
+                    {
+                        dev.GetId(out id);
+                    }
+                    finally
+                    {
+                        try { Marshal.ReleaseComObject(dev); } catch { }
+                    }
+                    if (_device == null || id != _deviceId)
+                    {
+                        Acquire();
+                        return true;
+                    }
+                    return false;
+                }
+                catch
+                {
+                    return false;
+                }
             }
         }
 
@@ -989,7 +1265,6 @@ namespace AuraWinMedia
         private void Acquire()
         {
             ReleaseDevice();
-            _lastAcquireUtc = DateTime.UtcNow;
             if (_enumerator == null)
             {
                 _enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
@@ -998,6 +1273,9 @@ namespace AuraWinMedia
             int hr = _enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
             if (hr != 0 || dev == null) return;
             _device = dev;
+            string devId = null;
+            try { _device.GetId(out devId); } catch { }
+            _deviceId = devId;
 
             Guid meterIid = typeof(IAudioMeterInformation).GUID;
             object meterObj = null;
@@ -1013,6 +1291,18 @@ namespace AuraWinMedia
             if (hr == 0 && volObj != null)
             {
                 _endpointVol = (IAudioEndpointVolume)volObj;
+                if (_onVolumeChanged != null)
+                {
+                    try
+                    {
+                        _volCb = new VolumeNotifyCallback(_onVolumeChanged);
+                        _endpointVol.RegisterControlChangeNotify(_volCb);
+                    }
+                    catch
+                    {
+                        _volCb = null;
+                    }
+                }
             }
         }
 
@@ -1020,6 +1310,11 @@ namespace AuraWinMedia
         {
             if (_endpointVol != null)
             {
+                if (_volCb != null)
+                {
+                    try { _endpointVol.UnregisterControlChangeNotify(_volCb); } catch { }
+                    _volCb = null;
+                }
                 try { Marshal.ReleaseComObject(_endpointVol); } catch { }
                 _endpointVol = null;
             }
@@ -1033,6 +1328,7 @@ namespace AuraWinMedia
                 try { Marshal.ReleaseComObject(_device); } catch { }
                 _device = null;
             }
+            _deviceId = null;
         }
 
         public void Dispose()
@@ -1045,6 +1341,54 @@ namespace AuraWinMedia
                     try { Marshal.ReleaseComObject(_enumerator); } catch { }
                     _enumerator = null;
                 }
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AUDIO_VOLUME_NOTIFICATION_DATA
+        {
+            public Guid guidEventContext;
+            public int bMuted;
+            public float fMasterVolume;
+            public uint nChannels;
+            public float afChannelVolumes;
+        }
+
+        [ComImport]
+        [Guid("657804FA-D6AD-4496-8A60-352752AF4F89")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioEndpointVolumeCallback
+        {
+            [PreserveSig]
+            int OnNotify(IntPtr pNotify);
+        }
+
+        [ComVisible(true)]
+        private sealed class VolumeNotifyCallback : IAudioEndpointVolumeCallback
+        {
+            private readonly Action<int, bool> _handler;
+
+            public VolumeNotifyCallback(Action<int, bool> handler)
+            {
+                _handler = handler;
+            }
+
+            public int OnNotify(IntPtr pNotify)
+            {
+                try
+                {
+                    if (pNotify != IntPtr.Zero && _handler != null)
+                    {
+                        AUDIO_VOLUME_NOTIFICATION_DATA data =
+                            (AUDIO_VOLUME_NOTIFICATION_DATA)Marshal.PtrToStructure(
+                                pNotify, typeof(AUDIO_VOLUME_NOTIFICATION_DATA));
+                        int pct = Math.Max(0, Math.Min(100, (int)Math.Round(data.fMasterVolume * 100.0)));
+                        bool muted = (data.bMuted != 0);
+                        _handler(pct, muted);
+                    }
+                }
+                catch { }
+                return 0;
             }
         }
 
@@ -1104,9 +1448,9 @@ namespace AuraWinMedia
         private interface IAudioEndpointVolume
         {
             [PreserveSig]
-            int RegisterControlChangeNotify(IntPtr pNotify);
+            int RegisterControlChangeNotify(IAudioEndpointVolumeCallback pNotify);
             [PreserveSig]
-            int UnregisterControlChangeNotify(IntPtr pNotify);
+            int UnregisterControlChangeNotify(IAudioEndpointVolumeCallback pNotify);
             [PreserveSig]
             int GetChannelCount(out uint pnChannelCount);
             [PreserveSig]

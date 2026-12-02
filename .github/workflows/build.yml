@@ -54,7 +54,7 @@ jobs:
           if (-not (Test-Path $interopDll)) {
             $interopDll = Get-ChildItem "$env:windir\Microsoft.NET\assembly\GAC_MSIL\System.Runtime.InteropServices.WindowsRuntime\*\System.Runtime.InteropServices.WindowsRuntime.dll" | Select-Object -First 1 -ExpandProperty FullName
           }
-          $refs = @("/r:$winmd", "/r:$rtDll", "/r:$interopDll", "/r:System.Drawing.dll")
+          $refs = @("/r:$winmd", "/r:$rtDll", "/r:$interopDll", "/r:System.Drawing.dll", "/r:System.Management.dll")
           foreach ($f in @("System.Runtime.dll","System.Collections.dll","System.IO.dll","System.Threading.dll","System.Threading.Tasks.dll","System.ObjectModel.dll")) {
             $fp = Join-Path $facades $f
             if (Test-Path $fp) { $refs += "/r:$fp" }

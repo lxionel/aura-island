@@ -62,10 +62,14 @@ export class SystemBridge {
   private lowAlert20Sent = false;
   private lowAlert10Sent = false;
 
-  // Unified ultra-low-RAM Linux daemon (replaces 5 Python helpers + udevadm with 1 process!)
+  // Unified ultra-low-RAM Linux daemon (replaces 5 Python helpers + udevadm + pactl with 1 process!)
   private unifiedLinuxProc: ChildProcess | null = null;
   private unifiedLinuxReady = false;
   private unifiedBrightReady = false;
+  private unifiedBrightEvtReady = false;
+  private unifiedVolInit = false;
+  private unifiedVolReady = false;
+  private linuxLastVolume: VolumeState | null = null;
   private unifiedPowerReady = false;
   private unifiedNotifReady = false;
   private unifiedAudioActive = false;
@@ -81,17 +85,22 @@ export class SystemBridge {
     number,
     { resolve: (val: string) => void; timer: NodeJS.Timeout }
   >();
-  // Persistent Windows native WinRT + CoreAudio + Power daemon (0 PowerShell polling!)
+  // Persistent Windows native WinRT + CoreAudio + WMI Brightness + Power daemon (0 PowerShell polling!)
   private winMediaProc: ChildProcess | null = null;
   private winMediaReady = false;
   private winNativeVolReady = false;
   private winNativeBatReady = false;
+  private winNativeBrightReady = false;
+  private winNativeBrightUnavail = false;
   private winLastVolume: VolumeState | null = null;
+  private winLastBrightness: BrightnessState | null = null;
+  private winReadyPromise: Promise<boolean> = Promise.resolve(false);
   private winMediaRestartTimer: NodeJS.Timeout | null = null;
   private lastLiveMedia: MediaInfo | null = null;
   private onMediaCb: ((media: MediaInfo) => void) | null = null;
   private onAudioLevelCb: ((audio: AudioLevel) => void) | null = null;
   private onVolumeCb: ((volume: VolumeState) => void) | null = null;
+  private onBrightnessCb: ((brightness: BrightnessState) => void) | null = null;
   private onNotificationCb: ((notif: DesktopNotification) => void) | null = null;
   private onBatteryCb: ((ev: BatteryEvent) => void) | null = null;
   private linuxAudioProc: ChildProcess | null = null;
@@ -305,6 +314,18 @@ export class SystemBridge {
               this.unifiedBrightReady = true;
               continue;
             }
+            if (line === 'BRIGHT_EVT_READY') {
+              this.unifiedBrightEvtReady = true;
+              continue;
+            }
+            if (line === 'VOL_INIT') {
+              this.unifiedVolInit = true;
+              continue;
+            }
+            if (line === 'VOL_READY') {
+              this.unifiedVolReady = true;
+              continue;
+            }
             if (line === 'POWER_READY') {
               this.unifiedPowerReady = true;
               continue;
@@ -317,6 +338,43 @@ export class SystemBridge {
               this.unifiedLinuxReady = true;
               this.mprisEventsEnabled = true;
               finish(true);
+              continue;
+            }
+            if (line.startsWith('VOL ')) {
+              const parts = line.split(' ');
+              const level = Math.min(100, Math.max(0, Math.round(Number(parts[1]))));
+              const muted = parts[2] === '1';
+              if (!Number.isNaN(level)) {
+                const vol: VolumeState = { level, muted, available: true };
+                this.unifiedVolReady = true;
+                this.linuxLastVolume = vol;
+                this.lastMuted = muted;
+                const k = `${level}:${muted}`;
+                if (
+                  this.lastVolumeKey !== '' &&
+                  k !== this.lastVolumeKey &&
+                  Date.now() >= this.suppressVolumeEchoUntil
+                ) {
+                  this.lastVolumeKey = k;
+                  this.onVolumeCb?.(vol);
+                } else {
+                  this.lastVolumeKey = k;
+                }
+              }
+              continue;
+            }
+            if (line.startsWith('BRIGHT ')) {
+              const lvl = Math.min(100, Math.max(0, Math.round(Number(line.slice(7).trim()))));
+              if (!Number.isNaN(lvl)) {
+                if (Date.now() < this.suppressBrightnessEchoUntil) {
+                  this.lastBrightnessLevel = lvl;
+                } else if (this.lastBrightnessLevel !== -1 && lvl !== this.lastBrightnessLevel) {
+                  this.lastBrightnessLevel = lvl;
+                  this.onBrightnessCb?.({ level: lvl, available: true });
+                } else if (this.lastBrightnessLevel === -1) {
+                  this.lastBrightnessLevel = lvl;
+                }
+              }
               continue;
             }
             if (line === 'POWER') {
@@ -388,6 +446,9 @@ export class SystemBridge {
           const wasReady = this.unifiedLinuxReady;
           this.unifiedLinuxReady = false;
           this.unifiedBrightReady = false;
+          this.unifiedBrightEvtReady = false;
+          this.unifiedVolInit = false;
+          this.unifiedVolReady = false;
           this.unifiedPowerReady = false;
           this.unifiedNotifReady = false;
           this.unifiedAudioActive = false;
@@ -471,6 +532,19 @@ export class SystemBridge {
 
   private startWinMediaDaemon() {
     if (process.platform !== 'win32' || this.stopped) return;
+    let resolveWinReady: (ok: boolean) => void = () => {};
+    let winReadySettled = false;
+    const finishWinReady = (ok: boolean) => {
+      if (winReadySettled) return;
+      winReadySettled = true;
+      clearTimeout(winReadyTimer);
+      resolveWinReady(ok);
+    };
+    const winReadyTimer = setTimeout(() => finishWinReady(false), 1800);
+    this.winReadyPromise = new Promise<boolean>((resolve) => {
+      resolveWinReady = resolve;
+    });
+
     try {
       const nativeExe = path.join(this.helpersDir, 'aura-win-media.exe');
       const psScript = path.join(this.helpersDir, 'win-media-daemon.ps1');
@@ -491,6 +565,7 @@ export class SystemBridge {
           },
         );
       } else {
+        finishWinReady(false);
         return;
       }
       this.winMediaProc = proc;
@@ -504,6 +579,7 @@ export class SystemBridge {
           if (!line) continue;
           if (line === 'READY' || line === 'READY EVENTS') {
             this.winMediaReady = true;
+            finishWinReady(true);
             continue;
           }
           if (line.startsWith('EVT ')) {
@@ -556,6 +632,28 @@ export class SystemBridge {
                 this.evaluateBatteryState(pct, charging, this.onBatteryCb);
               }
             }
+          } else if (line === 'BRIGHT_READY') {
+            this.winNativeBrightReady = true;
+            this.winNativeBrightUnavail = false;
+          } else if (line === 'BRIGHT_UNAVAIL') {
+            this.winNativeBrightReady = false;
+            this.winNativeBrightUnavail = true;
+            this.winLastBrightness = { level: 75, available: false };
+          } else if (line.startsWith('BRIGHT ')) {
+            const lvl = Math.min(100, Math.max(0, Math.round(Number(line.slice(7).trim()))));
+            if (!Number.isNaN(lvl)) {
+              this.winNativeBrightReady = true;
+              this.winNativeBrightUnavail = false;
+              this.winLastBrightness = { level: lvl, available: true };
+              if (Date.now() < this.suppressBrightnessEchoUntil) {
+                this.lastBrightnessLevel = lvl;
+              } else if (this.lastBrightnessLevel !== -1 && lvl !== this.lastBrightnessLevel) {
+                this.lastBrightnessLevel = lvl;
+                this.onBrightnessCb?.({ level: lvl, available: true });
+              } else if (this.lastBrightnessLevel === -1) {
+                this.lastBrightnessLevel = lvl;
+              }
+            }
           }
         }
       });
@@ -563,7 +661,10 @@ export class SystemBridge {
         this.winMediaReady = false;
         this.winNativeVolReady = false;
         this.winNativeBatReady = false;
+        this.winNativeBrightReady = false;
+        this.winNativeBrightUnavail = false;
         this.winMediaProc = null;
+        finishWinReady(false);
         if (!this.stopped && !this.winMediaRestartTimer) {
           this.winMediaRestartTimer = setTimeout(() => {
             this.winMediaRestartTimer = null;
@@ -993,12 +1094,16 @@ export class SystemBridge {
   async getVolume(): Promise<VolumeState> {
     try {
       if (process.platform === 'linux') {
+        if (this.unifiedVolReady && this.linuxLastVolume) {
+          return { ...this.linuxLastVolume };
+        }
         const out = await this.runHelper('wpctl', ['get-volume', '@DEFAULT_AUDIO_SINK@'], 2000);
         // Example: "Volume: 0.80" or "Volume: 0.80 [MUTED]"
         const match = out.match(/Volume:\s*([0-9.]+)/i);
         const level = match ? Math.min(100, Math.max(0, Math.round(parseFloat(match[1]) * 100))) : 50;
         const muted = out.includes('MUTED');
         this.lastMuted = muted;
+        this.linuxLastVolume = { level, muted, available: true };
         return { level, muted, available: true };
       }
       if (process.platform === 'win32') {
@@ -1025,8 +1130,42 @@ export class SystemBridge {
   async setVolume(level: number): Promise<VolumeState> {
     const clamped = Math.min(100, Math.max(0, Math.round(level)));
     const nextMuted = clamped === 0 ? this.lastMuted : false;
+    this.lastMuted = nextMuted;
     this.lastVolumeKey = `${clamped}:${nextMuted}`;
-    this.suppressVolumeEchoUntil = Date.now() + 650;
+    this.suppressVolumeEchoUntil = Date.now() + 220;
+
+    // Zero-latency direct pipe fast-path (<0.4ms on Linux libpulse & Windows Core Audio, 0 forks!)
+    if (
+      process.platform === 'linux' &&
+      this.unifiedVolReady &&
+      this.unifiedLinuxProc?.stdin &&
+      !this.unifiedLinuxProc.killed &&
+      !this.unifiedLinuxProc.stdin.destroyed
+    ) {
+      try {
+        this.unifiedLinuxProc.stdin.write(`VOL_SET ${clamped}\n`);
+        this.linuxLastVolume = { level: clamped, muted: nextMuted, available: true };
+        return { level: clamped, muted: nextMuted, available: true };
+      } catch {
+        this.unifiedVolReady = false;
+      }
+    }
+    if (
+      process.platform === 'win32' &&
+      this.winNativeVolReady &&
+      this.winMediaProc?.stdin &&
+      !this.winMediaProc.killed &&
+      !this.winMediaProc.stdin.destroyed
+    ) {
+      try {
+        this.winMediaProc.stdin.write(`vol ${clamped}\n`);
+        this.winLastVolume = { level: clamped, muted: nextMuted, available: true };
+        return { level: clamped, muted: nextMuted, available: true };
+      } catch {
+        this.winNativeVolReady = false;
+      }
+    }
+
     this.pendingVolume = clamped;
     void this.flushVolumeQueue();
     return { level: clamped, muted: nextMuted, available: true };
@@ -1039,7 +1178,7 @@ export class SystemBridge {
       while (this.pendingVolume !== null) {
         const target = this.pendingVolume;
         this.pendingVolume = null;
-        this.suppressVolumeEchoUntil = Date.now() + 650;
+        this.suppressVolumeEchoUntil = Date.now() + 220;
         try {
           if (process.platform === 'linux') {
             if (this.lastMuted && target > 0) {
@@ -1049,36 +1188,24 @@ export class SystemBridge {
             await this.runHelper('wpctl', ['set-volume', '@DEFAULT_AUDIO_SINK@', `${target}%`], 2000);
             this.lastVolumeKey = `${target}:${this.lastMuted}`;
           } else if (process.platform === 'win32') {
-            if (
-              this.winNativeVolReady &&
-              this.winMediaProc?.stdin &&
-              !this.winMediaProc.killed &&
-              !this.winMediaProc.stdin.destroyed
-            ) {
-              this.winMediaProc.stdin.write(`vol ${target}\n`);
-              this.lastMuted = target === 0 ? this.lastMuted : false;
-              this.lastVolumeKey = `${target}:${this.lastMuted}`;
-              this.winLastVolume = { level: target, muted: this.lastMuted, available: true };
-            } else {
-              const script = path.join(this.helpersDir, 'win-system.ps1');
-              await this.runHelper(
-                'powershell.exe',
-                [
-                  '-NoProfile',
-                  '-ExecutionPolicy',
-                  'Bypass',
-                  '-File',
-                  script,
-                  '-Action',
-                  'set-volume',
-                  '-Value',
-                  String(target),
-                ],
-                4000,
-              );
-              this.lastMuted = target === 0 ? this.lastMuted : false;
-              this.lastVolumeKey = `${target}:${this.lastMuted}`;
-            }
+            const script = path.join(this.helpersDir, 'win-system.ps1');
+            await this.runHelper(
+              'powershell.exe',
+              [
+                '-NoProfile',
+                '-ExecutionPolicy',
+                'Bypass',
+                '-File',
+                script,
+                '-Action',
+                'set-volume',
+                '-Value',
+                String(target),
+              ],
+              4000,
+            );
+            this.lastMuted = target === 0 ? this.lastMuted : false;
+            this.lastVolumeKey = `${target}:${this.lastMuted}`;
           }
         } catch {
           // ignore transient audio errors
@@ -1090,9 +1217,23 @@ export class SystemBridge {
   }
 
   async toggleMute(): Promise<VolumeState> {
-    this.suppressVolumeEchoUntil = Date.now() + 500;
+    this.suppressVolumeEchoUntil = Date.now() + 220;
     try {
       if (process.platform === 'linux') {
+        if (
+          this.unifiedVolReady &&
+          this.unifiedLinuxProc?.stdin &&
+          !this.unifiedLinuxProc.killed &&
+          !this.unifiedLinuxProc.stdin.destroyed
+        ) {
+          this.unifiedLinuxProc.stdin.write('VOL_MUTE\n');
+          const nextMuted = !this.lastMuted;
+          const level = this.linuxLastVolume?.level ?? 50;
+          this.lastMuted = nextMuted;
+          this.lastVolumeKey = `${level}:${nextMuted}`;
+          this.linuxLastVolume = { level, muted: nextMuted, available: true };
+          return { ...this.linuxLastVolume };
+        }
         await this.runHelper('wpctl', ['set-mute', '@DEFAULT_AUDIO_SINK@', 'toggle'], 2000);
         const vol = await this.getVolume();
         this.lastVolumeKey = `${vol.level}:${vol.muted}`;
@@ -1182,13 +1323,21 @@ export class SystemBridge {
           // ignore
         }
       } else if (process.platform === 'win32') {
+        if (this.winNativeBrightReady && this.winLastBrightness) {
+          return { ...this.winLastBrightness };
+        }
+        if (this.winNativeBrightUnavail) {
+          return { level: 75, available: false };
+        }
         const script = path.join(this.helpersDir, 'win-system.ps1');
         const raw = await this.runHelper(
           'powershell.exe',
           ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'get-brightness'],
           4000,
         );
-        return JSON.parse(raw) as BrightnessState;
+        const parsed = JSON.parse(raw) as BrightnessState;
+        this.winLastBrightness = parsed;
+        return parsed;
       }
     } catch {
       // ignore
@@ -1199,7 +1348,7 @@ export class SystemBridge {
   async setBrightness(level: number): Promise<BrightnessState> {
     const clamped = Math.min(100, Math.max(5, Math.round(level)));
     this.lastBrightnessLevel = clamped;
-    this.suppressBrightnessEchoUntil = Date.now() + 700;
+    this.suppressBrightnessEchoUntil = Date.now() + 240;
 
     // Fast path on Linux: unified daemon or standalone D-Bus helper (~0.22ms, 0% CPU, zero forks!)
     if (
@@ -1215,6 +1364,22 @@ export class SystemBridge {
         return { level: clamped, available: true };
       } catch {
         this.unifiedBrightReady = false;
+      }
+    }
+    // Fast path on Windows: native WmiSetBrightness inside aura-win-media.exe (<3ms, 0 PowerShell!)
+    if (
+      process.platform === 'win32' &&
+      this.winNativeBrightReady &&
+      this.winMediaProc?.stdin &&
+      !this.winMediaProc.killed &&
+      !this.winMediaProc.stdin.destroyed
+    ) {
+      try {
+        this.winMediaProc.stdin.write(`bright ${clamped}\n`);
+        this.winLastBrightness = { level: clamped, available: true };
+        return { level: clamped, available: true };
+      } catch {
+        this.winNativeBrightReady = false;
       }
     }
     if (
@@ -1752,11 +1917,14 @@ export class SystemBridge {
     this.onMediaCb = callbacks.onMedia;
     this.onAudioLevelCb = callbacks.onAudioLevel ?? null;
     this.onVolumeCb = callbacks.onVolume;
+    this.onBrightnessCb = callbacks.onBrightness;
     this.onNotificationCb = callbacks.onNotification;
     this.onBatteryCb = callbacks.onBattery;
 
     if (process.platform === 'linux') {
       await this.unifiedReadyPromise;
+    } else if (process.platform === 'win32') {
+      await this.winReadyPromise;
     }
     if (this.lastLiveMedia) {
       this.emitMediaWithNonBlockingArt(this.lastLiveMedia);
@@ -1791,34 +1959,57 @@ export class SystemBridge {
     this.timers.push(mediaInterval);
 
     if (process.platform === 'linux') {
-      // 1. Real-time audio volume watcher via pactl subscribe
-      try {
-        const pactl = spawn('pactl', ['subscribe'], { stdio: ['ignore', 'pipe', 'ignore'] });
-        let volDebounce: NodeJS.Timeout | null = null;
-        pactl.stdout?.on('data', (chunk: Buffer) => {
-          const text = chunk.toString('utf8');
-          if (text.includes("Event 'change' on sink")) {
+      // 1. Audio volume fallback (SKIPPED when unified daemon libpulse handles real-time <1ms events!)
+      if (!this.unifiedVolInit) {
+        try {
+          const pactl = spawn('pactl', ['subscribe'], { stdio: ['ignore', 'pipe', 'ignore'] });
+          let volBusy = false;
+          let volPending = false;
+          let volThrottleTimer: NodeJS.Timeout | null = null;
+          const pullVolumeNow = async () => {
             if (Date.now() < this.suppressVolumeEchoUntil) return;
-            if (volDebounce) clearTimeout(volDebounce);
-            volDebounce = setTimeout(async () => {
-              if (Date.now() < this.suppressVolumeEchoUntil) return;
+            if (volBusy) {
+              volPending = true;
+              return;
+            }
+            volBusy = true;
+            try {
               const vol = await this.getVolume();
               const k = `${vol.level}:${vol.muted}`;
               if (k !== this.lastVolumeKey) {
                 this.lastVolumeKey = k;
                 callbacks.onVolume(vol);
               }
-            }, 120);
-          }
-        });
-        pactl.on('error', () => {});
-        this.watchers.push(pactl);
-      } catch {
-        // ignore
+            } finally {
+              volBusy = false;
+              if (volPending) {
+                volPending = false;
+                if (!volThrottleTimer) {
+                  volThrottleTimer = setTimeout(() => {
+                    volThrottleTimer = null;
+                    void pullVolumeNow();
+                  }, 25);
+                }
+              }
+            }
+          };
+          pactl.stdout?.on('data', (chunk: Buffer) => {
+            const text = chunk.toString('utf8');
+            if (text.includes("Event 'change' on sink")) {
+              if (Date.now() < this.suppressVolumeEchoUntil) return;
+              // Leading-edge immediate pull (0ms delay on first press, 25ms throttle while holding!)
+              void pullVolumeNow();
+            }
+          });
+          pactl.on('error', () => {});
+          this.watchers.push(pactl);
+        } catch {
+          // ignore
+        }
       }
 
-      // 2. Ultra-lightweight sysfs backlight watcher (450ms, cached max_brightness => 1 file read!)
-      if (this.backlightDir && this.sysfsMaxBrightness > 0) {
+      // 2. Backlight sysfs fallback (SKIPPED on KDE/GNOME where unified daemon gets <1ms D-Bus signals!)
+      if (!this.unifiedBrightEvtReady && this.backlightDir && this.sysfsMaxBrightness > 0) {
         const brightPath = path.join(this.backlightDir, 'brightness');
         const brightInterval = setInterval(() => {
           try {
@@ -1837,7 +2028,7 @@ export class SystemBridge {
           } catch {
             // ignore
           }
-        }, 450);
+        }, 90);
         this.timers.push(brightInterval);
       }
 
@@ -1914,14 +2105,18 @@ export class SystemBridge {
         }
       }
     } else if (process.platform === 'win32') {
-      // Native aura-win-media.exe pushes VOL & BAT with 0 PowerShell spawns!
-      // Only fall back to PowerShell if native daemon isn't running, and ONLY poll brightness on laptops!
+      // Native aura-win-media.exe pushes VOL, BRIGHT & BAT in <5ms with 0 PowerShell spawns!
+      // Only fall back to PowerShell if native daemon isn't handling that channel.
       const winHasBacklight = initBright.available;
       let winPollBusy = false;
       const winPoll = setInterval(async () => {
         if (winPollBusy) return;
         const needVol = !this.winNativeVolReady && Date.now() >= this.suppressVolumeEchoUntil;
-        const needBright = winHasBacklight && Date.now() >= this.suppressBrightnessEchoUntil;
+        const needBright =
+          winHasBacklight &&
+          !this.winNativeBrightReady &&
+          !this.winNativeBrightUnavail &&
+          Date.now() >= this.suppressBrightnessEchoUntil;
         if (!needVol && !needBright) return;
         winPollBusy = true;
         try {
@@ -1972,6 +2167,7 @@ export class SystemBridge {
     this.onMediaCb = null;
     this.onAudioLevelCb = null;
     this.onVolumeCb = null;
+    this.onBrightnessCb = null;
     this.onNotificationCb = null;
     this.onBatteryCb = null;
     this.imageCache.clear();

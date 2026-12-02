@@ -588,8 +588,9 @@ function setExpandedState(nextExpanded: boolean, focusWindow = false) {
 
 function triggerTransientHud(durationMs = 2200) {
   if (!settings.showHudPopups || isExpanded) return;
+  const wasActive = isHudActive;
   isHudActive = true;
-  if (process.platform === 'linux') syncInputRegion();
+  if (!wasActive && process.platform === 'linux') syncInputRegion();
   if (hudTimer) clearTimeout(hudTimer);
   hudTimer = setTimeout(() => {
     isHudActive = false;

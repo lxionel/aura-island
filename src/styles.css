@@ -27,7 +27,6 @@
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.58);
   transform-origin: top center;
   transition: box-shadow 0.35s ease;
-  will-change: width, height, left;
 }
 
 .nusa-notch.is-closed {
@@ -158,6 +157,10 @@ input[type='range'].nusa-scrubber:hover::-webkit-slider-thumb {
 
 .nusa-fade {
   animation: page-fade 0.18s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.nusa-hud-pop {
+  animation: page-fade 0.08s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 @keyframes page-slide-next {

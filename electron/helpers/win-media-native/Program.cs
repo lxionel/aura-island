@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -34,6 +35,7 @@ namespace AuraWinMedia
         private static string _lastEmittedSig = "";
         private static double _lastEmittedPos = -1.0;
         private static DateTimeOffset _lastEmitUtc = DateTimeOffset.MinValue;
+        private static volatile bool _isPlaying = false;
 
         private static void Main(string[] args)
         {
@@ -116,7 +118,61 @@ namespace AuraWinMedia
                 catch { }
             }, null, 4000, 4000);
 
+            // Real-time Core Audio peak meter (only samples while Playing -> 0% idle CPU!)
+            var peakMeter = new CoreAudioPeakMeter();
+            double slowAvg = 0.08;
+            double lastSentLvl = -1.0;
+            double lastSentBeat = -1.0;
+            bool zeroSent = true;
+            var meterTimer = new Timer(delegate (object _)
+            {
+                try
+                {
+                    if (!_isPlaying)
+                    {
+                        if (!zeroSent)
+                        {
+                            zeroSent = true;
+                            lastSentLvl = 0.0;
+                            lastSentBeat = 0.0;
+                            WriteLine("LVL 0 0");
+                        }
+                        return;
+                    }
+                    float rawPeak = peakMeter.GetPeak();
+                    if (rawPeak < 0.004f)
+                    {
+                        if (!zeroSent)
+                        {
+                            zeroSent = true;
+                            lastSentLvl = 0.0;
+                            lastSentBeat = 0.0;
+                            WriteLine("LVL 0 0");
+                        }
+                        return;
+                    }
+                    zeroSent = false;
+                    double pk = Math.Min(1.0, Math.Max(0.0, (double)rawPeak));
+                    slowAvg = slowAvg * 0.91 + Math.Max(pk, 0.03) * 0.09;
+                    double lvl = Math.Min(1.0, (pk / Math.Max(slowAvg * 1.4, 0.06)) * 0.65 + pk * 0.35);
+                    double transient = Math.Max(0.0, (pk - slowAvg * 0.92) / Math.Max(slowAvg * 0.9, 0.05));
+                    double beat = Math.Min(1.0, transient * 0.85 + lvl * 0.35);
+                    if (Math.Abs(lvl - lastSentLvl) >= 0.02 || Math.Abs(beat - lastSentBeat) >= 0.025)
+                    {
+                        lastSentLvl = lvl;
+                        lastSentBeat = beat;
+                        WriteLine(
+                            "LVL " +
+                            lvl.ToString("0.###", CultureInfo.InvariantCulture) + " " +
+                            beat.ToString("0.###", CultureInfo.InvariantCulture));
+                    }
+                }
+                catch { }
+            }, null, 45, 45);
+
             exitEvent.Wait();
+            meterTimer.Dispose();
+            peakMeter.Dispose();
             heartbeat.Dispose();
             if (_debounceTimer != null) _debounceTimer.Dispose();
         }
@@ -469,7 +525,12 @@ namespace AuraWinMedia
 
                 if (shouldEmit)
                 {
+                    _isPlaying = (status == "Playing");
                     EmitState(active, player, title, artist, album, artUrl, status, posSec, durSec, canNext, canPrev);
+                }
+                else
+                {
+                    _isPlaying = (status == "Playing");
                 }
 
                 // Read cover art on background thread so track change + lyrics start in <5ms!
@@ -584,6 +645,7 @@ namespace AuraWinMedia
 
         private static void EmitEmpty()
         {
+            _isPlaying = false;
             EmitState(false, "", "", "", "", "", "Stopped", 0.0, 0.0, false, false);
         }
 
@@ -657,6 +719,141 @@ namespace AuraWinMedia
                 Console.Out.WriteLine(line);
                 Console.Out.Flush();
             }
+        }
+    }
+
+    internal sealed class CoreAudioPeakMeter : IDisposable
+    {
+        private readonly object _lock = new object();
+        private IMMDeviceEnumerator _enumerator;
+        private IMMDevice _device;
+        private IAudioMeterInformation _meter;
+        private DateTime _lastAcquireUtc = DateTime.MinValue;
+
+        public float GetPeak()
+        {
+            lock (_lock)
+            {
+                try
+                {
+                    if (_meter == null || (DateTime.UtcNow - _lastAcquireUtc).TotalSeconds > 5.0)
+                    {
+                        Acquire();
+                    }
+                    if (_meter == null) return 0f;
+                    float peak = 0f;
+                    int hr = _meter.GetPeakValue(out peak);
+                    if (hr != 0)
+                    {
+                        ReleaseDevice();
+                        return 0f;
+                    }
+                    return peak;
+                }
+                catch
+                {
+                    ReleaseDevice();
+                    return 0f;
+                }
+            }
+        }
+
+        private void Acquire()
+        {
+            ReleaseDevice();
+            _lastAcquireUtc = DateTime.UtcNow;
+            if (_enumerator == null)
+            {
+                _enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+            }
+            IMMDevice dev = null;
+            int hr = _enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+            if (hr != 0 || dev == null) return;
+            _device = dev;
+            Guid iid = typeof(IAudioMeterInformation).GUID;
+            object obj = null;
+            hr = _device.Activate(ref iid, 0x17u, IntPtr.Zero, out obj);
+            if (hr == 0 && obj != null)
+            {
+                _meter = (IAudioMeterInformation)obj;
+            }
+        }
+
+        private void ReleaseDevice()
+        {
+            if (_meter != null)
+            {
+                try { Marshal.ReleaseComObject(_meter); } catch { }
+                _meter = null;
+            }
+            if (_device != null)
+            {
+                try { Marshal.ReleaseComObject(_device); } catch { }
+                _device = null;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_lock)
+            {
+                ReleaseDevice();
+                if (_enumerator != null)
+                {
+                    try { Marshal.ReleaseComObject(_enumerator); } catch { }
+                    _enumerator = null;
+                }
+            }
+        }
+
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+        private class MMDeviceEnumeratorComObject { }
+
+        [ComImport]
+        [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceEnumerator
+        {
+            [PreserveSig]
+            int EnumAudioEndpoints(int dataFlow, uint dwStateMask, out IntPtr ppDevices);
+            [PreserveSig]
+            int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+            [PreserveSig]
+            int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
+            [PreserveSig]
+            int RegisterEndpointNotificationCallback(IntPtr pClient);
+            [PreserveSig]
+            int UnregisterEndpointNotificationCallback(IntPtr pClient);
+        }
+
+        [ComImport]
+        [Guid("D666063F-1587-4E43-81F1-B948E807363F")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDevice
+        {
+            [PreserveSig]
+            int Activate(ref Guid iid, uint dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+            [PreserveSig]
+            int OpenPropertyStore(uint stgmAccess, out IntPtr ppProperties);
+            [PreserveSig]
+            int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+            [PreserveSig]
+            int GetState(out uint pdwState);
+        }
+
+        [ComImport]
+        [Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioMeterInformation
+        {
+            [PreserveSig]
+            int GetPeakValue(out float pfPeak);
+            [PreserveSig]
+            int GetMeteringChannelCount(out uint pnChannelCount);
+            [PreserveSig]
+            int GetChannelsPeakValues(uint u32ChannelCount, [Out] float[] afPeakValues);
+            [PreserveSig]
+            int QueryHardwareSupport(out uint pdwHardwareSupportMask);
         }
     }
 }

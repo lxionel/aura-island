@@ -56,6 +56,11 @@ export interface BatteryEvent {
   charging: boolean;
 }
 
+export interface AudioLevel {
+  level: number;
+  beat: number;
+}
+
 export type NotchScale = 'auto' | '100' | '115' | '130';
 
 export interface MediaInfo {
@@ -269,6 +274,7 @@ export interface AuraAPI {
   onNotification: (cb: (notif: DesktopNotification) => void) => () => void;
   onNotificationsList: (cb: (list: DesktopNotification[]) => void) => () => void;
   onBatteryEvent: (cb: (ev: BatteryEvent) => void) => () => void;
+  onAudioLevel: (cb: (audio: AudioLevel) => void) => () => void;
   onOpenPage: (cb: (page: NotchPage) => void) => () => void;
   onUpdateState: (cb: (state: UpdateState) => void) => () => void;
 }

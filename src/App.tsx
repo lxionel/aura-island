@@ -306,6 +306,15 @@ export const App: React.FC = () => {
           playBatterySound(ev.kind);
         }
       }),
+      ...(window.auraAPI.onAudioLevel
+        ? [
+            window.auraAPI.onAudioLevel(({ level, beat }) => {
+              audioTargetRef.current.level = level;
+              audioTargetRef.current.beat = beat;
+              audioTargetRef.current.lastTs = performance.now();
+            }),
+          ]
+        : []),
       window.auraAPI.onOpenPage((p) => {
         if (activePagesRef.current.includes(p)) {
           setPage(p);
@@ -835,6 +844,10 @@ export const App: React.FC = () => {
   const expandedLayerRef = useRef<HTMLDivElement | null>(null);
   const closedLayerRef = useRef<HTMLDivElement | null>(null);
   const glowLayerRef = useRef<HTMLDivElement | null>(null);
+  const orbLeftRef = useRef<HTMLDivElement | null>(null);
+  const orbRightRef = useRef<HTMLDivElement | null>(null);
+  const beatRimRef = useRef<HTMLDivElement | null>(null);
+  const audioTargetRef = useRef({ level: 0, beat: 0, lastTs: 0 });
   const isHudVisibleRef = useRef(isHudVisible);
   const isSplitLyricsRef = useRef(isSplitLyricsActive);
   const hasClosedLyricsRef = useRef(hasClosedLyricsBar);
@@ -928,7 +941,7 @@ export const App: React.FC = () => {
 
     if (glowLayerRef.current) {
       const glowOp = isSplitLyricsRef.current
-        ? Math.max(hasClosedLyricsRef.current ? 0.55 : 0, smoothstep(0.2, 0.9, p))
+        ? Math.max(hasClosedLyricsRef.current ? 0.88 : 0, smoothstep(0.2, 0.9, p))
         : 0;
       glowLayerRef.current.style.opacity = glowOp.toFixed(3);
     }
@@ -1037,9 +1050,105 @@ export const App: React.FC = () => {
     );
   }, [notchW, notchH, scaleFactor, typingLock]);
 
+  // Real-time beat-reactive ambient glow animator (pure GPU transform+opacity, 0 React re-renders, 0% CPU when paused!)
+  const beatActive = media.active && media.status === 'Playing' && isSplitLyricsActive;
+  useEffect(() => {
+    const orbL = orbLeftRef.current;
+    const orbR = orbRightRef.current;
+    const rim = beatRimRef.current;
+
+    if (!beatActive) {
+      audioTargetRef.current.level = 0;
+      audioTargetRef.current.beat = 0;
+      if (orbL) {
+        orbL.style.transform = 'translate3d(0, 0, 0) scale(1)';
+        orbL.style.opacity = '0.45';
+      }
+      if (orbR) {
+        orbR.style.transform = 'translate3d(0, 0, 0) scale(1)';
+        orbR.style.opacity = '0.40';
+      }
+      if (rim) {
+        rim.style.transform = 'scaleY(0.6)';
+        rim.style.opacity = '0.22';
+      }
+      return;
+    }
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    let smoothLvl = 0;
+    let smoothBeat = 0;
+    let phase = 0;
+
+    const tick = (nowTs: number) => {
+      const dt = Math.min(0.05, Math.max(0.004, (nowTs - lastTs) / 1000));
+      lastTs = nowTs;
+
+      const src = audioTargetRef.current;
+      const hasLiveAudio = nowTs - src.lastTs < 1500;
+      let targetLvl = src.level;
+      let targetBeat = src.beat;
+
+      // Gentle fallback harmonic pulse for Demo Mode or systems without monitor capture
+      if (!hasLiveAudio) {
+        const t = nowTs * 0.001;
+        const pulse = Math.pow(Math.max(0, Math.sin(t * 6.28)), 4);
+        targetLvl = 0.25 + 0.35 * (0.5 + 0.5 * Math.sin(t * 2.7)) + pulse * 0.25;
+        targetBeat = 0.2 + pulse * 0.65;
+      }
+
+      // Fast attack on kick/vocal hits, velvety smooth decay
+      const lvlRate = targetLvl > smoothLvl ? 0.42 : 0.12;
+      const beatRate = targetBeat > smoothBeat ? 0.52 : 0.13;
+      smoothLvl += (targetLvl - smoothLvl) * lvlRate;
+      smoothBeat += (targetBeat - smoothBeat) * beatRate;
+
+      // Living liquid wave accelerates smoothly with the beat
+      phase += dt * (1.1 + smoothBeat * 4.6 + smoothLvl * 1.4);
+      const sway = Math.sin(phase);
+      const sway2 = Math.cos(phase * 0.78 + 1.1);
+
+      const lx = sway * (16 + smoothBeat * 24);
+      const ly = -smoothBeat * 6;
+      const lScaleX = 0.92 + smoothLvl * 0.26 + smoothBeat * 0.22;
+      const lScaleY = 0.85 + smoothBeat * 0.52;
+      const lOp = Math.min(1, 0.34 + smoothLvl * 0.38 + smoothBeat * 0.35);
+
+      const rx = -sway2 * (16 + smoothBeat * 22);
+      const ry = -smoothBeat * 5;
+      const rScaleX = 0.9 + smoothLvl * 0.24 + smoothBeat * 0.25;
+      const rScaleY = 0.84 + smoothBeat * 0.48;
+      const rOp = Math.min(1, 0.3 + smoothLvl * 0.34 + smoothBeat * 0.38);
+
+      const rimScaleY = 0.48 + smoothLvl * 0.38 + smoothBeat * 0.62;
+      const rimOp = Math.min(1, 0.16 + smoothLvl * 0.32 + smoothBeat * 0.55);
+
+      if (orbL) {
+        orbL.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0) scale(${lScaleX.toFixed(3)}, ${lScaleY.toFixed(3)})`;
+        orbL.style.opacity = lOp.toFixed(3);
+      }
+      if (orbR) {
+        orbR.style.transform = `translate3d(${rx.toFixed(1)}px, ${ry.toFixed(1)}px, 0) scale(${rScaleX.toFixed(3)}, ${rScaleY.toFixed(3)})`;
+        orbR.style.opacity = rOp.toFixed(3);
+      }
+      if (rim) {
+        rim.style.transform = `scaleY(${rimScaleY.toFixed(3)})`;
+        rim.style.opacity = rimOp.toFixed(3);
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [beatActive]);
+
   // Native non-passive wheel listener:
   // - Closed notch: vertical scroll adjusts system volume
-  // - Expanded notch: 2-finger horizontal touchpad swipe cycles pages with inertia rejection!
+  // - Expanded notch:
+  //     * Laptop 2-finger horizontal swipe (deltaX) cycles pages with inertia rejection
+  //     * Desktop PC vertical mouse wheel (deltaY) ALSO cycles pages when not scrolling an overflowing list!
   const volumeLevelRef = useRef(volume.level);
   volumeLevelRef.current = volume.level;
   const swipeRef = useRef({
@@ -1048,20 +1157,44 @@ export const App: React.FC = () => {
     lockedUntil: 0,
     lastDir: 0,
     prevAbsX: 0,
+    accY: 0,
+    vLastTs: 0,
+    vLockedUntil: 0,
+    vLastDir: 0,
+    prevAbsY: 0,
   });
 
   useEffect(() => {
     const el = notchElRef.current;
     if (!el) return;
 
+    const canInnerListScroll = (target: EventTarget | null, deltaY: number): boolean => {
+      let node = target instanceof HTMLElement ? target : null;
+      while (node && node !== el) {
+        if (node instanceof HTMLInputElement && node.type === 'range') return true;
+        const style = window.getComputedStyle(node);
+        const oy = style.overflowY;
+        if ((oy === 'auto' || oy === 'scroll') && node.scrollHeight > node.clientHeight + 2) {
+          const canDown = deltaY > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 2;
+          const canUp = deltaY < 0 && node.scrollTop > 2;
+          if (canDown || canUp) return true;
+        }
+        node = node.parentElement;
+      }
+      return false;
+    };
+
     const onWheel = (e: WheelEvent) => {
-      const absX = Math.abs(e.deltaX);
-      const absY = Math.abs(e.deltaY);
+      const mul = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 120 : 1;
+      const dx = e.deltaX * mul;
+      const dy = e.deltaY * mul;
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
 
       if (!expandedStateRef.current) {
         if (absY >= absX && absY > 0) {
           e.preventDefault();
-          const step = e.deltaY < 0 ? 5 : -5;
+          const step = dy < 0 ? 5 : -5;
           const nextVol = Math.min(100, Math.max(0, volumeLevelRef.current + step));
           volumeLevelRef.current = nextVol;
           handleVolumeChange(nextVol);
@@ -1070,40 +1203,79 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Predominantly horizontal 2-finger gesture (preserves vertical scroll inside lists)
-      if (absX <= absY * 1.25 || absX < 1.2) return;
-      e.preventDefault();
-
       const nowTs = performance.now();
       const st = swipeRef.current;
-      const dir: -1 | 1 = e.deltaX > 0 ? 1 : -1;
-      const gap = nowTs - st.lastTs;
 
-      if (gap > 140 || (st.lastDir !== 0 && dir !== st.lastDir)) {
-        st.accX = 0;
-        st.lockedUntil = 0;
-        st.prevAbsX = 0;
-      }
+      // 1) Horizontal 2-finger touchpad swipe
+      if (absX > absY * 1.25 && absX >= 1.2) {
+        e.preventDefault();
+        const dir: -1 | 1 = dx > 0 ? 1 : -1;
+        const gap = nowTs - st.lastTs;
 
-      if (nowTs < st.lockedUntil) {
-        const isNewFlick = absX > st.prevAbsX * 1.5 + 8 && gap > 20;
+        if (gap > 140 || (st.lastDir !== 0 && dir !== st.lastDir)) {
+          st.accX = 0;
+          st.lockedUntil = 0;
+          st.prevAbsX = 0;
+        }
+
+        if (nowTs < st.lockedUntil) {
+          const isNewFlick = absX > st.prevAbsX * 1.5 + 8 && gap > 20;
+          st.lastTs = nowTs;
+          st.lastDir = dir;
+          st.prevAbsX = absX;
+          if (!isNewFlick) return;
+          st.lockedUntil = 0;
+          st.accX = 0;
+        }
+
+        st.accX += dx;
         st.lastTs = nowTs;
         st.lastDir = dir;
         st.prevAbsX = absX;
-        if (!isNewFlick) return;
-        st.lockedUntil = 0;
-        st.accX = 0;
+
+        if (Math.abs(st.accX) >= 34) {
+          cyclePage(dir);
+          st.accX = 0;
+          st.lockedUntil = nowTs + 380;
+        }
+        return;
       }
 
-      st.accX += e.deltaX;
-      st.lastTs = nowTs;
-      st.lastDir = dir;
-      st.prevAbsX = absX;
+      // 2) Vertical PC mouse wheel tab switching (preserves sliders and scrollable lists!)
+      if (absY >= absX && absY >= 4) {
+        if (canInnerListScroll(e.target, dy)) return;
+        e.preventDefault();
 
-      if (Math.abs(st.accX) >= 34) {
-        cyclePage(dir);
-        st.accX = 0;
-        st.lockedUntil = nowTs + 380;
+        const dir: -1 | 1 = dy > 0 ? 1 : -1;
+        const gap = nowTs - st.vLastTs;
+
+        if (gap > 180 || (st.vLastDir !== 0 && dir !== st.vLastDir)) {
+          st.accY = 0;
+          st.vLockedUntil = 0;
+          st.prevAbsY = 0;
+        }
+
+        if (nowTs < st.vLockedUntil) {
+          const isDiscreteMouseNotch = absY >= 48 && gap > 45;
+          const isNewFlick = absY > st.prevAbsY * 1.5 + 10 && gap > 25;
+          st.vLastTs = nowTs;
+          st.vLastDir = dir;
+          st.prevAbsY = absY;
+          if (!isDiscreteMouseNotch && !isNewFlick) return;
+          st.vLockedUntil = 0;
+          st.accY = 0;
+        }
+
+        st.accY += dy;
+        st.vLastTs = nowTs;
+        st.vLastDir = dir;
+        st.prevAbsY = absY;
+
+        if (Math.abs(st.accY) >= 24) {
+          cyclePage(dir);
+          st.accY = 0;
+          st.vLockedUntil = nowTs + 260;
+        }
       }
     };
 
@@ -1115,6 +1287,9 @@ export const App: React.FC = () => {
   const timeLabel = time12.full;
   const dateLabel = formatDateBadge(now);
   const [r, g, b] = accentRgb;
+  const lr = Math.min(255, r + 54);
+  const lg = Math.min(255, g + 54);
+  const lb = Math.min(255, b + 54);
 
   return (
     <div className="relative w-full h-full bg-transparent">
@@ -1134,14 +1309,40 @@ export const App: React.FC = () => {
           ref={clipElRef}
           className="relative w-full h-full overflow-clip flex flex-col"
         >
-          {/* Image 1 Signature Album-Art Bottom Ambient Glow (coupled to spring!) */}
-          <div
-            ref={glowLayerRef}
-            className="pointer-events-none absolute inset-0"
-            style={{
-              background: `linear-gradient(to top, rgba(${r}, ${g}, ${b}, 0.72) 0%, rgba(${r}, ${g}, ${b}, 0.28) 38%, rgba(0, 0, 0, 0) 76%)`,
-            }}
-          />
+          {/* Living Audio-Reactive Album-Art Ambient Glow (coupled to spring & real beat!) */}
+          <div ref={glowLayerRef} className="pointer-events-none absolute inset-0 overflow-hidden">
+            <div
+              className="absolute inset-0"
+              style={{
+                background: `linear-gradient(to top, rgba(${r}, ${g}, ${b}, 0.44) 0%, rgba(${r}, ${g}, ${b}, 0.14) 44%, rgba(0, 0, 0, 0) 78%)`,
+              }}
+            />
+            <div
+              ref={orbLeftRef}
+              className="absolute -bottom-6 left-[8%] w-[58%] h-[88%] rounded-full will-change-transform"
+              style={{
+                background: `radial-gradient(ellipse at 50% 82%, rgba(${r}, ${g}, ${b}, 0.9) 0%, rgba(${r}, ${g}, ${b}, 0.34) 46%, rgba(0, 0, 0, 0) 74%)`,
+                opacity: 0.45,
+              }}
+            />
+            <div
+              ref={orbRightRef}
+              className="absolute -bottom-6 right-[8%] w-[56%] h-[86%] rounded-full will-change-transform"
+              style={{
+                background: `radial-gradient(ellipse at 50% 82%, rgba(${lr}, ${lg}, ${lb}, 0.8) 0%, rgba(${r}, ${g}, ${b}, 0.28) 46%, rgba(0, 0, 0, 0) 74%)`,
+                opacity: 0.4,
+              }}
+            />
+            <div
+              ref={beatRimRef}
+              className="absolute inset-x-0 bottom-0 h-[56%] will-change-transform"
+              style={{
+                background: `linear-gradient(to top, rgba(${lr}, ${lg}, ${lb}, 0.68) 0%, rgba(${r}, ${g}, ${b}, 0.22) 48%, rgba(0, 0, 0, 0) 100%)`,
+                transformOrigin: 'bottom center',
+                opacity: 0.22,
+              }}
+            />
+          </div>
 
           {/* LAYER 1: EXPANDED CONTENT (screen-locked integer X => 0px horizontal jitter!) */}
           <div

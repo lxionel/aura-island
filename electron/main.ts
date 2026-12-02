@@ -1339,6 +1339,11 @@ app.whenReady().then(async () => {
       broadcast('event:notifications-list', notificationsHistory);
     },
     onBattery: emitBatteryEvent,
+    onAudioLevel: (audio) => {
+      if (notchWindow && !notchWindow.isDestroyed() && notchWindow.isVisible()) {
+        notchWindow.webContents.send('event:audio-level', audio);
+      }
+    },
   });
 
   // Instant OS-level AC / Battery events (0ms on Windows WM_POWERBROADCAST + backup on Linux)

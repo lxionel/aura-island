@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
+  AudioLevel,
   BatteryEvent,
   BrightnessState,
   ControlCenterState,
@@ -37,6 +38,7 @@ export interface BridgeCallbacks {
   onBrightness: (brightness: BrightnessState) => void;
   onNotification: (notif: DesktopNotification) => void;
   onBattery: (ev: BatteryEvent) => void;
+  onAudioLevel?: (audio: AudioLevel) => void;
 }
 
 export class SystemBridge {
@@ -74,6 +76,9 @@ export class SystemBridge {
   private winMediaRestartTimer: NodeJS.Timeout | null = null;
   private lastLiveMedia: MediaInfo | null = null;
   private onMediaCb: ((media: MediaInfo) => void) | null = null;
+  private onAudioLevelCb: ((audio: AudioLevel) => void) | null = null;
+  private linuxAudioProc: ChildProcess | null = null;
+  private linuxAudioStopTimer: NodeJS.Timeout | null = null;
   private artFetchSeq = 0;
   private mediaPollBusy = false;
   private stopped = false;
@@ -128,6 +133,9 @@ export class SystemBridge {
     }
 
     this.lastLiveMedia = m;
+    if (process.platform === 'linux') {
+      this.syncLinuxAudioMeter(m.active && m.status === 'Playing');
+    }
 
     const key = `${m.active}|${m.status}|${m.title}|${m.artist}|${Math.floor(m.positionSec)}|${m.artUrl ? m.artUrl.length : 0}`;
     if (key !== this.lastMediaKey) {
@@ -285,6 +293,16 @@ export class SystemBridge {
               this.emitMediaWithNonBlockingArt(parsed);
             } catch {
               // ignore malformed event line
+            }
+          } else if (line.startsWith('LVL ')) {
+            const parts = line.split(' ');
+            const level = Number(parts[1]);
+            const beat = Number(parts[2] ?? parts[1]);
+            if (!Number.isNaN(level) && !Number.isNaN(beat)) {
+              this.onAudioLevelCb?.({
+                level: Math.max(0, Math.min(1, level)),
+                beat: Math.max(0, Math.min(1, beat)),
+              });
             }
           }
         }
@@ -1309,8 +1327,68 @@ export class SystemBridge {
     }
   }
 
+  private syncLinuxAudioMeter(playing: boolean) {
+    if (process.platform !== 'linux' || this.stopped) return;
+    if (playing) {
+      if (this.linuxAudioStopTimer) {
+        clearTimeout(this.linuxAudioStopTimer);
+        this.linuxAudioStopTimer = null;
+      }
+      if (this.linuxAudioProc && !this.linuxAudioProc.killed) return;
+      try {
+        const script = path.join(this.helpersDir, 'linux-audio-level.py');
+        if (!fs.existsSync(script)) return;
+        const proc = spawn('python3', [script], { stdio: ['ignore', 'pipe', 'ignore'] });
+        this.linuxAudioProc = proc;
+        let buf = '';
+        proc.stdout?.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          const lines = buf.split('\n');
+          buf = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('LVL ')) continue;
+            const parts = line.split(' ');
+            const level = Number(parts[1]);
+            const beat = Number(parts[2] ?? parts[1]);
+            if (!Number.isNaN(level) && !Number.isNaN(beat)) {
+              this.onAudioLevelCb?.({
+                level: Math.max(0, Math.min(1, level)),
+                beat: Math.max(0, Math.min(1, beat)),
+              });
+            }
+          }
+        });
+        const cleanup = () => {
+          if (this.linuxAudioProc === proc) this.linuxAudioProc = null;
+        };
+        proc.on('exit', cleanup);
+        proc.on('error', cleanup);
+      } catch {
+        this.linuxAudioProc = null;
+      }
+    } else {
+      if (!this.linuxAudioProc) return;
+      if (!this.linuxAudioStopTimer) {
+        this.linuxAudioStopTimer = setTimeout(() => {
+          this.linuxAudioStopTimer = null;
+          if (this.linuxAudioProc) {
+            try {
+              this.linuxAudioProc.kill();
+            } catch {
+              // ignore
+            }
+            this.linuxAudioProc = null;
+          }
+          this.onAudioLevelCb?.({ level: 0, beat: 0 });
+        }, 1200);
+      }
+    }
+  }
+
   async startWatchers(callbacks: BridgeCallbacks) {
     this.onMediaCb = callbacks.onMedia;
+    this.onAudioLevelCb = callbacks.onAudioLevel ?? null;
     if (this.lastLiveMedia) {
       this.emitMediaWithNonBlockingArt(this.lastLiveMedia);
     }
@@ -1512,9 +1590,22 @@ export class SystemBridge {
   stop() {
     this.stopped = true;
     this.onMediaCb = null;
+    this.onAudioLevelCb = null;
     if (this.winMediaRestartTimer) {
       clearTimeout(this.winMediaRestartTimer);
       this.winMediaRestartTimer = null;
+    }
+    if (this.linuxAudioStopTimer) {
+      clearTimeout(this.linuxAudioStopTimer);
+      this.linuxAudioStopTimer = null;
+    }
+    if (this.linuxAudioProc) {
+      try {
+        this.linuxAudioProc.kill();
+      } catch {
+        // ignore
+      }
+      this.linuxAudioProc = null;
     }
     for (const t of this.timers) clearInterval(t);
     this.timers = [];

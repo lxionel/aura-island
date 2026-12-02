@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
+  AudioLevel,
   AuraAPI,
   AuraSettings,
   BatteryEvent,
@@ -76,6 +77,7 @@ const api: AuraAPI = {
   onNotificationsList: (cb: (list: DesktopNotification[]) => void) =>
     subscribe('event:notifications-list', cb),
   onBatteryEvent: (cb: (ev: BatteryEvent) => void) => subscribe('event:battery', cb),
+  onAudioLevel: (cb: (audio: AudioLevel) => void) => subscribe('event:audio-level', cb),
   onOpenPage: (cb: (page: NotchPage) => void) => subscribe('event:open-page', cb),
   onUpdateState: (cb: (state: UpdateState) => void) => subscribe('event:update-state', cb),
 };

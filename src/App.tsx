@@ -23,6 +23,7 @@ import {
   type LyricsResult,
   type MediaInfo,
   type NotchPage,
+  type ShareSessionState,
   type ShelfFile,
   type SystemStats,
   type TaskItem,
@@ -178,6 +179,11 @@ export const App: React.FC = () => {
   const [shelfFiles, setShelfFiles] = useState<ShelfFile[]>(() =>
     loadArray<ShelfFile>('aura_shelf_v4', []),
   );
+  const [shareState, setShareState] = useState<ShareSessionState | null>(null);
+  const [shareLoading, setShareLoading] = useState(false);
+  const [shareError, setShareError] = useState('');
+  const [qrPinned, setQrPinned] = useState(false);
+  const prevShareDownloadsRef = useRef(0);
   const [tasks, setTasks] = useState<TaskItem[]>(() => loadArray<TaskItem>('aura_tasks_v4', []));
 
   // Clock & Date
@@ -254,7 +260,10 @@ export const App: React.FC = () => {
     const unsubs = [
       window.auraAPI.onExpandedChange((exp) => {
         setExpanded(exp);
-        if (!exp) setTypingLock(false);
+        if (!exp) {
+          setTypingLock(false);
+          setQrPinned(false);
+        }
       }),
       window.auraAPI.onSettingsChange((next) => {
         setSettings(next);
@@ -319,7 +328,30 @@ export const App: React.FC = () => {
           setPage(p);
         }
       }),
+      ...(window.auraAPI.onQrShareUpdate
+        ? [
+            window.auraAPI.onQrShareUpdate((st) => {
+              if (
+                st?.active &&
+                st.downloads > prevShareDownloadsRef.current &&
+                reminderSoundsRef.current
+              ) {
+                playNotificationChime();
+              }
+              prevShareDownloadsRef.current = st?.downloads ?? 0;
+              setShareState(st);
+              if (!st?.active) setQrPinned(false);
+            }),
+          ]
+        : []),
     ];
+
+    void window.auraAPI.getQrShareState?.().then((st) => {
+      if (mounted && st?.active) {
+        prevShareDownloadsRef.current = st.downloads;
+        setShareState(st);
+      }
+    });
 
     return () => {
       mounted = false;
@@ -356,11 +388,31 @@ export const App: React.FC = () => {
       }
     };
     const onLeave = () => window.auraAPI?.reportWindowPointer(false);
+    const onDragEnter = (e: DragEvent) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+      if (activePagesRef.current.includes('shelf')) {
+        setPage('shelf');
+      }
+      if (!expandedStateRef.current) {
+        setExpanded(true);
+        window.auraAPI?.requestExpand(true, false);
+      }
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+      }
+    };
     document.documentElement.addEventListener('mouseenter', onEnter);
     document.documentElement.addEventListener('mouseleave', onLeave);
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
     return () => {
       document.documentElement.removeEventListener('mouseenter', onEnter);
       document.documentElement.removeEventListener('mouseleave', onLeave);
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
     };
   }, []);
 
@@ -369,6 +421,7 @@ export const App: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && expanded) {
         setTypingLock(false);
+        setQrPinned(false);
         window.auraAPI?.requestExpand(false);
       }
     };
@@ -642,6 +695,41 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleStartQrShare = useCallback(async (filePath: string) => {
+    if (!window.auraAPI?.startQrShare || !filePath) return;
+    setShareError('');
+    setShareLoading(true);
+    try {
+      const res = await window.auraAPI.startQrShare(filePath);
+      if (res.active) {
+        prevShareDownloadsRef.current = res.downloads;
+        setShareState(res);
+        setQrPinned(true);
+        setPage('shelf');
+        window.auraAPI.requestExpand(true, false);
+      } else {
+        setShareError(res.error || 'No se pudo iniciar Notch-Share');
+      }
+    } catch {
+      setShareError('No se pudo abrir el servidor local');
+    } finally {
+      setShareLoading(false);
+    }
+  }, []);
+
+  const handleStopQrShare = useCallback(async () => {
+    setQrPinned(false);
+    setShareError('');
+    setShareState(null);
+    prevShareDownloadsRef.current = 0;
+    await window.auraAPI?.stopQrShare?.();
+  }, []);
+
+  const handleMinimizeQr = useCallback(() => {
+    setQrPinned(false);
+    window.auraAPI?.requestExpand(false);
+  }, []);
+
   // Poll CPU/RAM/Battery/Mic ONLY while System tab is visibly open (0% idle overhead!)
   useEffect(() => {
     if (!expanded || page !== 'system' || !window.auraAPI?.getSystemStats) return;
@@ -755,13 +843,15 @@ export const App: React.FC = () => {
 
   const isHudVisible = !expanded && hud !== null && settings.showHudPopups;
 
+  const isQrShareActive = page === 'shelf' && Boolean(shareState?.active);
+
   // Keep expanded content pinned to its own layout width/height during close fade-out
   // so shrinking the notch NEVER squishes or re-wraps text mid-animation!
   const expandedW = isSplitLyricsActive
     ? 556
     : page === 'system' || page === 'control'
       ? 444
-      : page === 'calendar'
+      : page === 'calendar' || isQrShareActive
         ? 436
         : page === 'notifications' || page === 'todo'
           ? 424
@@ -770,11 +860,13 @@ export const App: React.FC = () => {
     ? 162
     : page === 'calendar'
       ? 226
-      : page === 'system' || page === 'control'
-        ? 200
-        : page === 'notifications' || page === 'todo'
-          ? 186
-          : 178;
+      : isQrShareActive
+        ? 216
+        : page === 'system' || page === 'control'
+          ? 200
+          : page === 'notifications' || page === 'todo'
+            ? 186
+            : 178;
 
   // Dynamic closed width for live lyrics bar (exact even integer for 0px symmetry!)
   const closedLyricsBaseW =
@@ -1027,13 +1119,15 @@ export const App: React.FC = () => {
   }, [applySpringDom]);
 
   // Keep main process cursor hover hitbox 100% synced to active notch geometry!
+  // Also holds the notch steadily open while scanning a freshly generated Notch-Share QR code!
+  const keepNotchOpen = typingLock || (qrPinned && isQrShareActive);
   useEffect(() => {
     window.auraAPI?.reportNotchGeometry(
       Math.round(notchW * scaleFactor),
       Math.round(notchH * scaleFactor),
-      typingLock,
+      keepNotchOpen,
     );
-  }, [notchW, notchH, scaleFactor, typingLock]);
+  }, [notchW, notchH, scaleFactor, keepNotchOpen]);
 
   // Real-time beat-reactive ambient glow animator (pure GPU transform+opacity, ONLY runs when glow is visible!)
   const beatActive =
@@ -1571,6 +1665,9 @@ export const App: React.FC = () => {
               {page === 'shelf' && (
                 <ShelfPage
                   files={shelfFiles}
+                  shareState={shareState}
+                  shareLoading={shareLoading}
+                  shareError={shareError}
                   unreadCount={unreadCount}
                   dateLabel={dateLabel}
                   timeLabel={timeLabel}
@@ -1580,6 +1677,10 @@ export const App: React.FC = () => {
                   onRemoveFile={(id) =>
                     setShelfFiles((prev) => prev.filter((item) => item.id !== id))
                   }
+                  onStartQrShare={handleStartQrShare}
+                  onStopQrShare={handleStopQrShare}
+                  onMinimizeQr={handleMinimizeQr}
+                  onClearShareError={() => setShareError('')}
                 />
               )}
 
@@ -1858,6 +1959,12 @@ export const App: React.FC = () => {
               <>
                 <NotificationRingBadge unreadCount={unreadCount} size={18} />
                 <div className="flex items-baseline gap-1">
+                  {shareState?.active && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse self-center mr-0.5"
+                      title="Notch-Share QR activo"
+                    />
+                  )}
                   <span className="text-[13.5px] font-bold text-white tracking-tight tabular-nums">
                     {time12.clock}
                   </span>

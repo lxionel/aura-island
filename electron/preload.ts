@@ -8,6 +8,7 @@ import type {
   DesktopNotification,
   MediaInfo,
   NotchPage,
+  ShareSessionState,
   UpdateState,
   VolumeState,
 } from '../src/shared/types';
@@ -54,6 +55,9 @@ const api: AuraAPI = {
   openShelfFile: (filePath) => ipcRenderer.invoke('shelf:open', filePath),
   copyPath: (filePath) => ipcRenderer.invoke('shelf:copy', filePath),
   startFileDrag: (filePath) => ipcRenderer.send('shelf:drag', filePath),
+  startQrShare: (filePath) => ipcRenderer.invoke('share:start', filePath),
+  stopQrShare: () => ipcRenderer.invoke('share:stop'),
+  getQrShareState: () => ipcRenderer.invoke('share:state'),
 
   sendTestNotification: (title, body) => ipcRenderer.invoke('notify:test', title, body),
   dismissNotification: (id) => ipcRenderer.send('notify:dismiss', id),
@@ -82,6 +86,8 @@ const api: AuraAPI = {
   onAudioLevel: (cb: (audio: AudioLevel) => void) => subscribe('event:audio-level', cb),
   onOpenPage: (cb: (page: NotchPage) => void) => subscribe('event:open-page', cb),
   onUpdateState: (cb: (state: UpdateState) => void) => subscribe('event:update-state', cb),
+  onQrShareUpdate: (cb: (state: ShareSessionState | null) => void) =>
+    subscribe('event:qr-share', cb),
 };
 
 contextBridge.exposeInMainWorld('auraAPI', api);

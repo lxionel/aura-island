@@ -143,6 +143,21 @@ export interface ShelfFile {
   addedAt: number;
 }
 
+export interface ShareSessionState {
+  active: boolean;
+  fileName: string;
+  filePath: string;
+  fileSize: number;
+  url: string;
+  ip: string;
+  port: number;
+  qrDataUrl: string;
+  expiresAt: number;
+  visits: number;
+  downloads: number;
+  error?: string;
+}
+
 export interface TaskItem {
   id: string;
   text: string;
@@ -246,11 +261,14 @@ export interface AuraAPI {
   lockScreen: () => void;
   fetchLyrics: (title: string, artist: string, album: string, durationSec: number) => Promise<LyricsResult>;
 
-  // Shelf files
+  // Shelf files & Notch-Share QR
   pickShelfFiles: () => Promise<ShelfFile[]>;
   openShelfFile: (filePath: string) => Promise<void>;
   copyPath: (filePath: string) => Promise<void>;
   startFileDrag: (filePath: string) => void;
+  startQrShare: (filePath: string) => Promise<ShareSessionState>;
+  stopQrShare: () => Promise<void>;
+  getQrShareState: () => Promise<ShareSessionState | null>;
 
   // Notifications & App
   sendTestNotification: (title: string, body: string) => Promise<void>;
@@ -279,6 +297,7 @@ export interface AuraAPI {
   onAudioLevel: (cb: (audio: AudioLevel) => void) => () => void;
   onOpenPage: (cb: (page: NotchPage) => void) => () => void;
   onUpdateState: (cb: (state: UpdateState) => void) => () => void;
+  onQrShareUpdate: (cb: (state: ShareSessionState | null) => void) => () => void;
 }
 
 declare global {

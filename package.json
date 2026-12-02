@@ -1,6 +1,6 @@
 {
   "name": "aura-island",
-  "version": "2.0.12",
+  "version": "2.1.0",
   "description": "Isla dinámica multiplataforma (Linux y Windows) de código abierto",
   "author": {
     "name": "Lionel",
@@ -24,12 +24,14 @@
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
+    "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.0",
     "@types/node": "^22.14.0",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.4.0",

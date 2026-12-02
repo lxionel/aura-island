@@ -18,6 +18,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { NotchShareService } from './services/notchShare';
 import { SystemBridge } from './services/systemBridge';
 import { AppUpdater } from './services/updater';
 import { fetchLyrics, initLyricsCache, prefetchLyrics } from './services/webServices';
@@ -138,6 +139,7 @@ let settingsWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let bridge: SystemBridge | null = null;
 let updater: AppUpdater | null = null;
+let notchShare: NotchShareService | null = null;
 let lastTrayUpdatePhase = '';
 let inputShapeProc: ChildProcess | null = null;
 let isQuitting = false;
@@ -230,6 +232,7 @@ function relaunchIntoUpdatedPackage(reopenSettingsSection?: string) {
   }
   globalShortcut.unregisterAll();
   updater?.stop();
+  notchShare?.stop();
   bridge?.stop();
   try {
     app.releaseSingleInstanceLock();
@@ -1489,6 +1492,32 @@ function registerIpc() {
     });
   });
 
+  ipcMain.handle('share:start', async (_e, filePath: string) => {
+    if (!notchShare) {
+      return {
+        active: false,
+        fileName: '',
+        filePath: filePath || '',
+        fileSize: 0,
+        url: '',
+        ip: '',
+        port: 0,
+        qrDataUrl: '',
+        expiresAt: 0,
+        visits: 0,
+        downloads: 0,
+        error: 'Servicio Notch-Share no inicializado',
+      };
+    }
+    return await notchShare.start(filePath);
+  });
+
+  ipcMain.handle('share:stop', () => {
+    notchShare?.stop();
+  });
+
+  ipcMain.handle('share:state', () => notchShare?.getState() ?? null);
+
   ipcMain.handle('notify:test', async (_e, title: string, body: string) => {
     const payload: DesktopNotification = {
       id: `local-${Date.now()}`,
@@ -1582,6 +1611,9 @@ app.whenReady().then(async () => {
   });
 
   initLinuxPackageUpgradeGuard();
+  notchShare = new NotchShareService((state) => {
+    broadcast('event:qr-share', state);
+  });
   registerIpc();
   bridge = new SystemBridge(resolveHelpersDir());
   createNotchWindow();
@@ -1669,6 +1701,7 @@ app.on('will-quit', () => {
   } catch {}
   globalShortcut.unregisterAll();
   updater?.stop();
+  notchShare?.stop();
   bridge?.stop();
 });
 

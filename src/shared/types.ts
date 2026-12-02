@@ -227,6 +227,7 @@ export interface AuraAPI {
   reportNotchGeometry: (width: number, height: number, keepOpen: boolean) => void;
   reportWindowPointer: (inside: boolean) => void;
   requestExpand: (expanded: boolean, focusWindow?: boolean) => void;
+  setAudioMeterActive?: (active: boolean) => void;
 
   // Media & System
   mediaControl: (action: 'play-pause' | 'next' | 'previous' | 'seek', value?: number) => Promise<void>;

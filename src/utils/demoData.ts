@@ -72,6 +72,7 @@ export function describeWeatherCode(code: number): { label: string; kind: 'sun' 
 }
 
 let sharedAudioCtx: AudioContext | null = null;
+let audioCloseTimer: number | null = null;
 
 function getSharedAudioContext(): AudioContext | null {
   try {
@@ -84,6 +85,16 @@ function getSharedAudioContext(): AudioContext | null {
     if (sharedAudioCtx.state === 'suspended') {
       void sharedAudioCtx.resume();
     }
+    // Auto-close AudioContext 2.8s after sound ends so Chromium releases the ~67MB AudioService!
+    if (audioCloseTimer !== null) window.clearTimeout(audioCloseTimer);
+    audioCloseTimer = window.setTimeout(() => {
+      audioCloseTimer = null;
+      if (sharedAudioCtx && sharedAudioCtx.state !== 'closed') {
+        const ctxToClose = sharedAudioCtx;
+        sharedAudioCtx = null;
+        void ctxToClose.close().catch(() => {});
+      }
+    }, 2800);
     return sharedAudioCtx;
   } catch {
     return null;

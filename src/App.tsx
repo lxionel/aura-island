@@ -28,7 +28,7 @@ import {
   type TaskItem,
   type VolumeState,
 } from './shared/types';
-import { extractAccentColor, formatDuration } from './utils/themes';
+import { extractAccentPalette, formatDuration } from './utils/themes';
 import {
   DEMO_TRACKS,
   playBatterySound,
@@ -132,7 +132,8 @@ export const App: React.FC = () => {
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [lyricsRetryNonce, setLyricsRetryNonce] = useState(0);
-  const [accentRgb, setAccentRgb] = useState<[number, number, number]>([37, 99, 235]);
+  const [accentRgb, setAccentRgb] = useState<[number, number, number]>([56, 152, 255]);
+  const [secondaryRgb, setSecondaryRgb] = useState<[number, number, number]>([139, 92, 246]);
 
   const [volume, setVolume] = useState<VolumeState>({ level: 65, muted: false, available: true });
   const [brightness, setBrightness] = useState<BrightnessState>({ level: 70, available: true });
@@ -460,15 +461,19 @@ export const App: React.FC = () => {
     };
   }, [trackKey, lyricsRetryNonce, settings.demoMode]);
 
-  // Dynamic album-art color extraction for Split Lyrics glow (Image 1!)
+  // Dynamic vibrant bi-chromatic album-art palette extraction for living ambient glow
   useEffect(() => {
     if (!media.active || !media.artUrl) {
-      setAccentRgb([37, 99, 235]);
+      setAccentRgb([56, 152, 255]);
+      setSecondaryRgb([139, 92, 246]);
       return;
     }
     let cancelled = false;
-    extractAccentColor(media.artUrl).then((rgb) => {
-      if (!cancelled) setAccentRgb(rgb);
+    extractAccentPalette(media.artUrl).then((pal) => {
+      if (!cancelled) {
+        setAccentRgb(pal.primary);
+        setSecondaryRgb(pal.secondary);
+      }
     });
     return () => {
       cancelled = true;
@@ -941,8 +946,10 @@ export const App: React.FC = () => {
 
     if (glowLayerRef.current) {
       const glowOp = isSplitLyricsRef.current
-        ? Math.max(hasClosedLyricsRef.current ? 0.88 : 0, smoothstep(0.2, 0.9, p))
-        : 0;
+        ? Math.max(hasClosedLyricsRef.current ? 1 : 0, smoothstep(0.18, 0.86, p))
+        : hasClosedLyricsRef.current
+          ? 1 - smoothstep(0.1, 0.45, p)
+          : 0;
       glowLayerRef.current.style.opacity = glowOp.toFixed(3);
     }
   }, []);
@@ -1050,8 +1057,17 @@ export const App: React.FC = () => {
     );
   }, [notchW, notchH, scaleFactor, typingLock]);
 
-  // Real-time beat-reactive ambient glow animator (pure GPU transform+opacity, 0 React re-renders, 0% CPU when paused!)
-  const beatActive = media.active && media.status === 'Playing' && isSplitLyricsActive;
+  // Real-time beat-reactive ambient glow animator (pure GPU transform+opacity, ONLY runs when glow is visible!)
+  const beatActive =
+    media.active &&
+    media.status === 'Playing' &&
+    ((expanded && isSplitLyricsActive) || (!expanded && hasClosedLyricsBar));
+  useEffect(() => {
+    window.auraAPI?.setAudioMeterActive?.(beatActive);
+    return () => {
+      window.auraAPI?.setAudioMeterActive?.(false);
+    };
+  }, [beatActive]);
   useEffect(() => {
     const orbL = orbLeftRef.current;
     const orbR = orbRightRef.current;
@@ -1062,15 +1078,15 @@ export const App: React.FC = () => {
       audioTargetRef.current.beat = 0;
       if (orbL) {
         orbL.style.transform = 'translate3d(0, 0, 0) scale(1)';
-        orbL.style.opacity = '0.45';
+        orbL.style.opacity = '0.62';
       }
       if (orbR) {
         orbR.style.transform = 'translate3d(0, 0, 0) scale(1)';
-        orbR.style.opacity = '0.40';
+        orbR.style.opacity = '0.56';
       }
       if (rim) {
-        rim.style.transform = 'scaleY(0.6)';
-        rim.style.opacity = '0.22';
+        rim.style.transform = 'scaleY(0.7)';
+        rim.style.opacity = '0.40';
       }
       return;
     }
@@ -1110,19 +1126,19 @@ export const App: React.FC = () => {
       const sway2 = Math.cos(phase * 0.78 + 1.1);
 
       const lx = sway * (16 + smoothBeat * 24);
-      const ly = -smoothBeat * 6;
-      const lScaleX = 0.92 + smoothLvl * 0.26 + smoothBeat * 0.22;
-      const lScaleY = 0.85 + smoothBeat * 0.52;
-      const lOp = Math.min(1, 0.34 + smoothLvl * 0.38 + smoothBeat * 0.35);
+      const ly = -smoothBeat * 5;
+      const lScaleX = 0.94 + smoothLvl * 0.24 + smoothBeat * 0.22;
+      const lScaleY = 0.9 + smoothBeat * 0.45;
+      const lOp = Math.min(1, 0.56 + smoothLvl * 0.26 + smoothBeat * 0.28);
 
       const rx = -sway2 * (16 + smoothBeat * 22);
-      const ry = -smoothBeat * 5;
-      const rScaleX = 0.9 + smoothLvl * 0.24 + smoothBeat * 0.25;
-      const rScaleY = 0.84 + smoothBeat * 0.48;
-      const rOp = Math.min(1, 0.3 + smoothLvl * 0.34 + smoothBeat * 0.38);
+      const ry = -smoothBeat * 4;
+      const rScaleX = 0.92 + smoothLvl * 0.22 + smoothBeat * 0.24;
+      const rScaleY = 0.88 + smoothBeat * 0.42;
+      const rOp = Math.min(1, 0.52 + smoothLvl * 0.26 + smoothBeat * 0.28);
 
-      const rimScaleY = 0.48 + smoothLvl * 0.38 + smoothBeat * 0.62;
-      const rimOp = Math.min(1, 0.16 + smoothLvl * 0.32 + smoothBeat * 0.55);
+      const rimScaleY = 0.56 + smoothLvl * 0.36 + smoothBeat * 0.56;
+      const rimOp = Math.min(1, 0.38 + smoothLvl * 0.28 + smoothBeat * 0.44);
 
       if (orbL) {
         orbL.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0) scale(${lScaleX.toFixed(3)}, ${lScaleY.toFixed(3)})`;
@@ -1287,9 +1303,10 @@ export const App: React.FC = () => {
   const timeLabel = time12.full;
   const dateLabel = formatDateBadge(now);
   const [r, g, b] = accentRgb;
-  const lr = Math.min(255, r + 54);
-  const lg = Math.min(255, g + 54);
-  const lb = Math.min(255, b + 54);
+  const [r2, g2, b2] = secondaryRgb;
+  const lr = Math.min(255, r + 62);
+  const lg = Math.min(255, g + 62);
+  const lb = Math.min(255, b + 62);
 
   return (
     <div className="relative w-full h-full bg-transparent">
@@ -1309,37 +1326,50 @@ export const App: React.FC = () => {
           ref={clipElRef}
           className="relative w-full h-full overflow-clip flex flex-col"
         >
-          {/* Living Audio-Reactive Album-Art Ambient Glow (coupled to spring & real beat!) */}
-          <div ref={glowLayerRef} className="pointer-events-none absolute inset-0 overflow-hidden">
+          {/* Living Audio-Reactive Bi-Chromatic Neon Glow (coupled to spring & real beat!) */}
+          <div
+            ref={glowLayerRef}
+            className="pointer-events-none absolute inset-0 overflow-hidden"
+          >
             <div
               className="absolute inset-0"
               style={{
-                background: `linear-gradient(to top, rgba(${r}, ${g}, ${b}, 0.44) 0%, rgba(${r}, ${g}, ${b}, 0.14) 44%, rgba(0, 0, 0, 0) 78%)`,
+                background: `linear-gradient(to top, rgba(${r}, ${g}, ${b}, 0.62) 0%, rgba(${r2}, ${g2}, ${b2}, 0.28) 48%, rgba(0, 0, 0, 0) 86%)`,
               }}
             />
             <div
               ref={orbLeftRef}
-              className="absolute -bottom-6 left-[8%] w-[58%] h-[88%] rounded-full will-change-transform"
+              className={`absolute bottom-[-18%] left-[2%] w-[64%] h-[118%] rounded-full ${beatActive ? 'will-change-transform' : ''}`}
               style={{
-                background: `radial-gradient(ellipse at 50% 82%, rgba(${r}, ${g}, ${b}, 0.9) 0%, rgba(${r}, ${g}, ${b}, 0.34) 46%, rgba(0, 0, 0, 0) 74%)`,
-                opacity: 0.45,
+                background: `radial-gradient(ellipse at 50% 78%, rgba(${r}, ${g}, ${b}, 1) 0%, rgba(${r}, ${g}, ${b}, 0.56) 46%, rgba(0, 0, 0, 0) 78%)`,
+                mixBlendMode: 'screen',
+                opacity: 0.62,
               }}
             />
             <div
               ref={orbRightRef}
-              className="absolute -bottom-6 right-[8%] w-[56%] h-[86%] rounded-full will-change-transform"
+              className={`absolute bottom-[-18%] right-[2%] w-[62%] h-[116%] rounded-full ${beatActive ? 'will-change-transform' : ''}`}
               style={{
-                background: `radial-gradient(ellipse at 50% 82%, rgba(${lr}, ${lg}, ${lb}, 0.8) 0%, rgba(${r}, ${g}, ${b}, 0.28) 46%, rgba(0, 0, 0, 0) 74%)`,
-                opacity: 0.4,
+                background: `radial-gradient(ellipse at 50% 78%, rgba(${r2}, ${g2}, ${b2}, 0.96) 0%, rgba(${r2}, ${g2}, ${b2}, 0.50) 46%, rgba(0, 0, 0, 0) 78%)`,
+                mixBlendMode: 'screen',
+                opacity: 0.56,
               }}
             />
             <div
               ref={beatRimRef}
-              className="absolute inset-x-0 bottom-0 h-[56%] will-change-transform"
+              className={`absolute inset-x-0 bottom-0 h-[68%] ${beatActive ? 'will-change-transform' : ''}`}
               style={{
-                background: `linear-gradient(to top, rgba(${lr}, ${lg}, ${lb}, 0.68) 0%, rgba(${r}, ${g}, ${b}, 0.22) 48%, rgba(0, 0, 0, 0) 100%)`,
+                background: `linear-gradient(to top, rgba(${lr}, ${lg}, ${lb}, 0.92) 0%, rgba(${r}, ${g}, ${b}, 0.42) 44%, rgba(0, 0, 0, 0) 100%)`,
+                mixBlendMode: 'screen',
                 transformOrigin: 'bottom center',
-                opacity: 0.22,
+                opacity: 0.4,
+              }}
+            />
+            {/* Crisp luminous bottom neon hairline */}
+            <div
+              className="absolute inset-x-3 bottom-0 h-[1.5px] rounded-full"
+              style={{
+                background: `linear-gradient(90deg, rgba(${r}, ${g}, ${b}, 0.2), rgba(${lr}, ${lg}, ${lb}, 0.98), rgba(${r2}, ${g2}, ${b2}, 0.9), rgba(${r}, ${g}, ${b}, 0.2))`,
               }}
             />
           </div>

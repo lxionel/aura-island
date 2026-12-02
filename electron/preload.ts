@@ -31,6 +31,7 @@ const api: AuraAPI = {
   reportWindowPointer: (inside) => ipcRenderer.send('notch:pointer', inside),
   requestExpand: (expanded, focusWindow = false) =>
     ipcRenderer.send('notch:request-expand', expanded, focusWindow),
+  setAudioMeterActive: (active) => ipcRenderer.send('audio-meter:set', active),
 
   mediaControl: (action, value) => ipcRenderer.invoke('media:control', action, value),
   setVolume: (level) => ipcRenderer.invoke('volume:set', level),

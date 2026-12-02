@@ -46,7 +46,7 @@ if (
     : ['--ozone-platform=x11', ...process.argv.slice(1)];
   try {
     const child = spawn(relaunchBin, relaunchArgs, {
-      env: { ...process.env, AURA_X11_RELAUNCH: '1' },
+      env: { ...process.env, AURA_X11_RELAUNCH: '1', MALLOC_ARENA_MAX: '2' },
       detached: true,
       stdio: 'ignore',
     });
@@ -63,6 +63,21 @@ if (process.platform === 'linux') {
 
 // Allow notification chime Web Audio playback even before first click in notchWindow
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+// Low-RAM Chromium/V8 tuning (preserves 60fps GPU springs, transparency, and zero-jitter overlays)
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=96 --optimize-for-size');
+app.commandLine.appendSwitch('enable-low-end-device-mode');
+app.commandLine.appendSwitch('num-raster-threads', '1');
+app.commandLine.appendSwitch('renderer-process-limit', '2');
+app.commandLine.appendSwitch('disable-http-cache');
+app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+app.commandLine.appendSwitch('gpu-program-cache-size-kb', '2048');
+app.commandLine.appendSwitch('disable-component-update');
+app.commandLine.appendSwitch('disable-background-networking');
+app.commandLine.appendSwitch(
+  'disable-features',
+  'SpareRendererForSitePerProcess,BackForwardCache,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,HardwareMediaKeyHandling,AutofillServerCommunication,HeavyAdIntervention,InterestFeedContentSuggestions',
+);
 
 // Single instance lock
 const gotLock = app.requestSingleInstanceLock();
@@ -475,12 +490,16 @@ function startLinuxInputShapeHelper() {
 
 function setLinuxInputRegion(x: number, y: number, width: number, height: number) {
   if (process.platform !== 'linux' || !notchWindow || notchWindow.isDestroyed()) return;
-  if (!inputShapeProc || !inputShapeProc.stdin || inputShapeProc.stdin.destroyed) {
-    startLinuxInputShapeHelper();
-  }
-  if (!inputShapeProc?.stdin || inputShapeProc.stdin.destroyed) return;
   try {
     const xid = notchWindow.getNativeWindowHandle().readUInt32LE(0);
+    // Preferred: unified Linux daemon (saves a separate Python process!)
+    if (bridge?.setLinuxInputShape(xid, x, y, width, height)) {
+      return;
+    }
+    if (!inputShapeProc || !inputShapeProc.stdin || inputShapeProc.stdin.destroyed) {
+      startLinuxInputShapeHelper();
+    }
+    if (!inputShapeProc?.stdin || inputShapeProc.stdin.destroyed) return;
     inputShapeProc.stdin.write(`${xid} ${Math.round(x)} ${Math.round(y)} ${Math.round(width)} ${Math.round(height)}\n`);
   } catch {
     // ignore transient XID errors
@@ -721,6 +740,9 @@ function createNotchWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      spellcheck: false,
+      enableWebSQL: false,
+      v8CacheOptions: 'none',
     },
   });
 
@@ -739,7 +761,6 @@ function createNotchWindow() {
     positionNotchWin();
     notchWindow.showInactive();
     if (process.platform === 'linux') {
-      startLinuxInputShapeHelper();
       syncInputRegion();
       setTimeout(() => syncInputRegion(), 150);
     }
@@ -801,6 +822,9 @@ function openSettingsWindow(section = 'general') {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      spellcheck: false,
+      enableWebSQL: false,
+      v8CacheOptions: 'none',
     },
   });
 
@@ -1013,6 +1037,10 @@ function registerIpc() {
   ipcMain.on('notch:request-expand', (_e, nextExpanded: boolean, focusWin = false) => {
     setExpandedState(nextExpanded, focusWin);
     if (nextExpanded) wakeCursorLoop();
+  });
+
+  ipcMain.on('audio-meter:set', (_e, active: boolean) => {
+    bridge?.setAudioMeterWanted(Boolean(active));
   });
 
   ipcMain.handle(
@@ -1300,12 +1328,12 @@ app.whenReady().then(async () => {
   });
 
   registerIpc();
+  bridge = new SystemBridge(resolveHelpersDir());
   createNotchWindow();
   createTray();
   startCursorHoverLoop();
   updater.startAutoSchedule();
 
-  bridge = new SystemBridge(resolveHelpersDir());
   const emitBatteryEvent = (ev: import('../src/shared/types').BatteryEvent) => {
     triggerTransientHud(3000);
     broadcast('event:battery', ev);

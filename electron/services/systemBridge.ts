@@ -1,3 +1,4 @@
+import { nativeImage } from 'electron';
 import { execFile, spawn, ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -61,7 +62,17 @@ export class SystemBridge {
   private lowAlert20Sent = false;
   private lowAlert10Sent = false;
 
-  // Persistent Linux MPRIS daemon (0 forks + real-time D-Bus PropertiesChanged push!)
+  // Unified ultra-low-RAM Linux daemon (replaces 5 Python helpers + udevadm with 1 process!)
+  private unifiedLinuxProc: ChildProcess | null = null;
+  private unifiedLinuxReady = false;
+  private unifiedBrightReady = false;
+  private unifiedPowerReady = false;
+  private unifiedNotifReady = false;
+  private unifiedAudioActive = false;
+  private audioMeterWanted = false;
+  private unifiedReadyPromise: Promise<boolean> = Promise.resolve(false);
+
+  // Legacy Linux MPRIS fallback daemon (used only if unified daemon fails to launch)
   private mprisProc: ChildProcess | null = null;
   private mprisReady = false;
   private mprisEventsEnabled = false;
@@ -70,13 +81,19 @@ export class SystemBridge {
     number,
     { resolve: (val: string) => void; timer: NodeJS.Timeout }
   >();
-  // Persistent Windows SMTC daemon (loads WinRT once -> 0 PowerShell re-spawns, <1ms commands!)
+  // Persistent Windows native WinRT + CoreAudio + Power daemon (0 PowerShell polling!)
   private winMediaProc: ChildProcess | null = null;
   private winMediaReady = false;
+  private winNativeVolReady = false;
+  private winNativeBatReady = false;
+  private winLastVolume: VolumeState | null = null;
   private winMediaRestartTimer: NodeJS.Timeout | null = null;
   private lastLiveMedia: MediaInfo | null = null;
   private onMediaCb: ((media: MediaInfo) => void) | null = null;
   private onAudioLevelCb: ((audio: AudioLevel) => void) | null = null;
+  private onVolumeCb: ((volume: VolumeState) => void) | null = null;
+  private onNotificationCb: ((notif: DesktopNotification) => void) | null = null;
+  private onBatteryCb: ((ev: BatteryEvent) => void) | null = null;
   private linuxAudioProc: ChildProcess | null = null;
   private linuxAudioStopTimer: NodeJS.Timeout | null = null;
   private artFetchSeq = 0;
@@ -100,13 +117,67 @@ export class SystemBridge {
     this.detectBacklightDir();
     this.detectBatteryDir();
     this.sampleCpuTotals();
-    this.startBrightnessHelper();
-    this.startMprisDaemon();
-    this.startWinMediaDaemon();
+    if (process.platform === 'linux') {
+      this.startUnifiedLinuxDaemon();
+    } else if (process.platform === 'win32') {
+      this.startWinMediaDaemon();
+    }
+  }
+
+  /** Fast-path X11 ShapeInput via the unified Linux daemon (saves a separate Python process!). */
+  setLinuxInputShape(xid: number, x: number, y: number, w: number, h: number): boolean {
+    if (
+      process.platform !== 'linux' ||
+      !this.unifiedLinuxProc ||
+      this.unifiedLinuxProc.killed ||
+      !this.unifiedLinuxProc.stdin ||
+      this.unifiedLinuxProc.stdin.destroyed
+    ) {
+      return false;
+    }
+    try {
+      this.unifiedLinuxProc.stdin.write(
+        `SHAPE ${xid} ${Math.round(x)} ${Math.round(y)} ${Math.round(w)} ${Math.round(h)}\n`,
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   hasLiveMediaEvents(): boolean {
-    return this.mprisEventsEnabled || this.winMediaReady;
+    return this.unifiedLinuxReady || this.mprisEventsEnabled || this.winMediaReady;
+  }
+
+  /** Only run system audio capture (parec) when the audio-reactive glow is actually visible on screen! */
+  setAudioMeterWanted(wanted: boolean) {
+    this.audioMeterWanted = wanted;
+    if (process.platform === 'linux') {
+      const playing = this.lastLiveMedia?.active === true && this.lastLiveMedia?.status === 'Playing';
+      this.syncLinuxAudioMeter(wanted && playing);
+    }
+  }
+
+  private compressDataUrlIfHuge(dataUrl: string): string {
+    if (!dataUrl || !dataUrl.startsWith('data:image/') || dataUrl.length <= 120_000) {
+      return dataUrl;
+    }
+    try {
+      const comma = dataUrl.indexOf(',');
+      if (comma < 0) return dataUrl;
+      const buf = Buffer.from(dataUrl.slice(comma + 1), 'base64');
+      const img = nativeImage.createFromBuffer(buf);
+      if (img.isEmpty()) return dataUrl;
+      const sz = img.getSize();
+      const target = sz.width > 192 || sz.height > 192 ? img.resize({ width: 192 }) : img;
+      const jpg = target.toJPEG(84);
+      if (jpg.byteLength > 0 && jpg.byteLength < buf.byteLength) {
+        return `data:image/jpeg;base64,${jpg.toString('base64')}`;
+      }
+    } catch {
+      // keep original
+    }
+    return dataUrl;
   }
 
   private emitMediaWithNonBlockingArt(rawMedia: MediaInfo) {
@@ -115,6 +186,10 @@ export class SystemBridge {
 
     let needsRemoteInline = false;
     let needsFallbackArt = false;
+
+    if (m.artUrl && m.artUrl.startsWith('data:image/') && m.artUrl.length > 120_000) {
+      m.artUrl = this.compressDataUrlIfHuge(m.artUrl);
+    }
 
     if (m.artUrl && m.artUrl.startsWith('http')) {
       const cached = this.imageCache.get(m.artUrl);
@@ -134,7 +209,7 @@ export class SystemBridge {
 
     this.lastLiveMedia = m;
     if (process.platform === 'linux') {
-      this.syncLinuxAudioMeter(m.active && m.status === 'Playing');
+      this.syncLinuxAudioMeter(this.audioMeterWanted && m.active && m.status === 'Playing');
     }
 
     const key = `${m.active}|${m.status}|${m.title}|${m.artist}|${Math.floor(m.positionSec)}|${m.artUrl ? m.artUrl.length : 0}`;
@@ -188,6 +263,150 @@ export class SystemBridge {
       // Cancel any pending fallback fetch from earlier empty-art emit of this track
       ++this.artFetchSeq;
     }
+  }
+
+  private startUnifiedLinuxDaemon() {
+    if (process.platform !== 'linux' || this.stopped) return;
+    const script = path.join(this.helpersDir, 'linux-daemon.py');
+    if (!fs.existsSync(script)) {
+      this.startBrightnessHelper();
+      this.startMprisDaemon();
+      return;
+    }
+
+    this.unifiedReadyPromise = new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(startupTimer);
+        if (!ok && !this.stopped) {
+          this.startBrightnessHelper();
+          this.startMprisDaemon();
+        }
+        resolve(ok);
+      };
+      const startupTimer = setTimeout(() => finish(false), 2500);
+
+      try {
+        const proc = spawn('python3', [script], { stdio: ['pipe', 'pipe', 'ignore'] });
+        this.unifiedLinuxProc = proc;
+        let buf = '';
+
+        proc.stdout?.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          const lines = buf.split('\n');
+          buf = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) continue;
+
+            if (line.startsWith('BRIGHT_READY')) {
+              this.unifiedBrightReady = true;
+              continue;
+            }
+            if (line === 'POWER_READY') {
+              this.unifiedPowerReady = true;
+              continue;
+            }
+            if (line === 'NOTIF_READY') {
+              this.unifiedNotifReady = true;
+              continue;
+            }
+            if (line === 'READY UNIFIED') {
+              this.unifiedLinuxReady = true;
+              this.mprisEventsEnabled = true;
+              finish(true);
+              continue;
+            }
+            if (line === 'POWER') {
+              if (this.batteryDir && this.onBatteryCb) {
+                const b = this.readLinuxBattery();
+                this.evaluateBatteryState(b.pct, b.charging, this.onBatteryCb);
+              }
+              continue;
+            }
+            if (line.startsWith('EVT ')) {
+              try {
+                const parsed = JSON.parse(line.slice(4)) as MediaInfo;
+                this.emitMediaWithNonBlockingArt(parsed);
+              } catch {
+                // ignore malformed event line
+              }
+              continue;
+            }
+            if (line.startsWith('NOTIF ')) {
+              try {
+                const data = JSON.parse(line.slice(6)) as {
+                  appName: string;
+                  title: string;
+                  body: string;
+                  timestamp: number;
+                };
+                this.onNotificationCb?.({
+                  id: `${data.timestamp}-${Math.random().toString(36).slice(2, 7)}`,
+                  appName: data.appName,
+                  title: data.title,
+                  body: data.body,
+                  timestamp: data.timestamp || Date.now(),
+                  read: false,
+                });
+              } catch {
+                // ignore malformed notification
+              }
+              continue;
+            }
+            if (line.startsWith('LVL ')) {
+              const parts = line.split(' ');
+              const level = Number(parts[1]);
+              const beat = Number(parts[2] ?? parts[1]);
+              if (!Number.isNaN(level) && !Number.isNaN(beat)) {
+                this.onAudioLevelCb?.({
+                  level: Math.max(0, Math.min(1, level)),
+                  beat: Math.max(0, Math.min(1, beat)),
+                });
+              }
+              continue;
+            }
+            if (line.startsWith('RES ')) {
+              const rest = line.slice(4);
+              const sp = rest.indexOf(' ');
+              if (sp <= 0) continue;
+              const id = Number(rest.slice(0, sp));
+              const payload = rest.slice(sp + 1);
+              const entry = this.mprisPending.get(id);
+              if (entry) {
+                clearTimeout(entry.timer);
+                this.mprisPending.delete(id);
+                entry.resolve(payload);
+              }
+            }
+          }
+        });
+
+        const reset = () => {
+          const wasReady = this.unifiedLinuxReady;
+          this.unifiedLinuxReady = false;
+          this.unifiedBrightReady = false;
+          this.unifiedPowerReady = false;
+          this.unifiedNotifReady = false;
+          this.unifiedAudioActive = false;
+          this.unifiedLinuxProc = null;
+          if (wasReady) this.mprisEventsEnabled = false;
+          for (const [, entry] of this.mprisPending) {
+            clearTimeout(entry.timer);
+            entry.resolve('');
+          }
+          this.mprisPending.clear();
+          finish(false);
+        };
+        proc.on('exit', reset);
+        proc.on('error', reset);
+      } catch {
+        this.unifiedLinuxProc = null;
+        finish(false);
+      }
+    });
   }
 
   private startMprisDaemon() {
@@ -304,11 +523,46 @@ export class SystemBridge {
                 beat: Math.max(0, Math.min(1, beat)),
               });
             }
+          } else if (line.startsWith('VOL ')) {
+            const parts = line.split(' ');
+            const level = Math.min(100, Math.max(0, Math.round(Number(parts[1]))));
+            const muted = parts[2] === '1';
+            if (!Number.isNaN(level)) {
+              const vol: VolumeState = { level, muted, available: true };
+              this.winNativeVolReady = true;
+              this.winLastVolume = vol;
+              this.lastMuted = muted;
+              const k = `${level}:${muted}`;
+              if (
+                this.lastVolumeKey !== '' &&
+                k !== this.lastVolumeKey &&
+                Date.now() >= this.suppressVolumeEchoUntil
+              ) {
+                this.lastVolumeKey = k;
+                this.onVolumeCb?.(vol);
+              } else {
+                this.lastVolumeKey = k;
+              }
+            }
+          } else if (line.startsWith('BAT ')) {
+            const parts = line.split(' ');
+            const rawPct = Math.round(Number(parts[1]));
+            const charging = parts[2] === '1';
+            if (!Number.isNaN(rawPct)) {
+              const pct = rawPct >= 0 && rawPct <= 100 ? rawPct : null;
+              this.winNativeBatReady = true;
+              this.winBatteryCache = { ts: Date.now(), pct, charging };
+              if (this.onBatteryCb) {
+                this.evaluateBatteryState(pct, charging, this.onBatteryCb);
+              }
+            }
           }
         }
       });
       const reset = () => {
         this.winMediaReady = false;
+        this.winNativeVolReady = false;
+        this.winNativeBatReady = false;
         this.winMediaProc = null;
         if (!this.stopped && !this.winMediaRestartTimer) {
           this.winMediaRestartTimer = setTimeout(() => {
@@ -327,13 +581,13 @@ export class SystemBridge {
 
   private sendMprisDaemon(cmd: string, arg = '', timeoutMs = 1800): Promise<string> {
     return new Promise((resolve) => {
-      if (
-        !this.mprisReady ||
-        !this.mprisProc ||
-        !this.mprisProc.stdin ||
-        this.mprisProc.killed ||
-        this.mprisProc.stdin.destroyed
-      ) {
+      const activeProc =
+        this.unifiedLinuxReady && this.unifiedLinuxProc
+          ? this.unifiedLinuxProc
+          : this.mprisReady && this.mprisProc
+            ? this.mprisProc
+            : null;
+      if (!activeProc || !activeProc.stdin || activeProc.killed || activeProc.stdin.destroyed) {
         resolve('');
         return;
       }
@@ -345,7 +599,7 @@ export class SystemBridge {
       this.mprisPending.set(id, { resolve, timer });
       try {
         const msg = arg ? `${id} ${cmd} ${arg}\n` : `${id} ${cmd}\n`;
-        this.mprisProc.stdin.write(msg);
+        activeProc.stdin.write(msg);
       } catch {
         clearTimeout(timer);
         this.mprisPending.delete(id);
@@ -571,9 +825,28 @@ export class SystemBridge {
       if (!res.ok) return url;
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.byteLength > 2_500_000) return url;
-      const mime = res.headers.get('content-type') || 'image/jpeg';
-      const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
-      if (this.imageCache.size > 40) {
+      let dataUrl = '';
+      if (buf.byteLength > 55_000) {
+        try {
+          const img = nativeImage.createFromBuffer(buf);
+          if (!img.isEmpty()) {
+            const sz = img.getSize();
+            const resized = sz.width > 192 || sz.height > 192 ? img.resize({ width: 192 }) : img;
+            const jpg = resized.toJPEG(84);
+            if (jpg.byteLength > 0) {
+              dataUrl = `data:image/jpeg;base64,${jpg.toString('base64')}`;
+            }
+          }
+        } catch {
+          // fallback to raw bytes if small enough
+        }
+      }
+      if (!dataUrl) {
+        if (buf.byteLength > 450_000) return url;
+        const mime = res.headers.get('content-type') || 'image/jpeg';
+        dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+      }
+      if (this.imageCache.size >= 12) {
         const firstKey = this.imageCache.keys().next().value;
         if (firstKey) this.imageCache.delete(firstKey);
       }
@@ -603,7 +876,7 @@ export class SystemBridge {
     }
 
     const remember = (val: string) => {
-      if (this.fallbackArtCache.size > 60) {
+      if (this.fallbackArtCache.size >= 20) {
         const firstKey = this.fallbackArtCache.keys().next().value;
         if (firstKey) this.fallbackArtCache.delete(firstKey);
       }
@@ -623,7 +896,7 @@ export class SystemBridge {
       const json = (await res.json()) as { results?: Array<{ artworkUrl100?: string }> };
       const rawUrl = json?.results?.[0]?.artworkUrl100;
       if (!rawUrl) return remember('');
-      const hiResUrl = rawUrl.replace(/\d+x\d+bb/, '300x300bb');
+      const hiResUrl = rawUrl.replace(/\d+x\d+bb/, '160x160bb');
       const inlined = await this.inlineRemoteImage(hiResUrl);
       return remember(inlined || '');
     } catch {
@@ -729,6 +1002,9 @@ export class SystemBridge {
         return { level, muted, available: true };
       }
       if (process.platform === 'win32') {
+        if (this.winNativeVolReady && this.winLastVolume) {
+          return { ...this.winLastVolume };
+        }
         const script = path.join(this.helpersDir, 'win-system.ps1');
         const raw = await this.runHelper(
           'powershell.exe',
@@ -737,6 +1013,7 @@ export class SystemBridge {
         );
         const res = JSON.parse(raw) as VolumeState;
         this.lastMuted = res.muted;
+        this.winLastVolume = res;
         return res;
       }
     } catch {
@@ -772,24 +1049,36 @@ export class SystemBridge {
             await this.runHelper('wpctl', ['set-volume', '@DEFAULT_AUDIO_SINK@', `${target}%`], 2000);
             this.lastVolumeKey = `${target}:${this.lastMuted}`;
           } else if (process.platform === 'win32') {
-            const script = path.join(this.helpersDir, 'win-system.ps1');
-            await this.runHelper(
-              'powershell.exe',
-              [
-                '-NoProfile',
-                '-ExecutionPolicy',
-                'Bypass',
-                '-File',
-                script,
-                '-Action',
-                'set-volume',
-                '-Value',
-                String(target),
-              ],
-              4000,
-            );
-            this.lastMuted = target === 0 ? this.lastMuted : false;
-            this.lastVolumeKey = `${target}:${this.lastMuted}`;
+            if (
+              this.winNativeVolReady &&
+              this.winMediaProc?.stdin &&
+              !this.winMediaProc.killed &&
+              !this.winMediaProc.stdin.destroyed
+            ) {
+              this.winMediaProc.stdin.write(`vol ${target}\n`);
+              this.lastMuted = target === 0 ? this.lastMuted : false;
+              this.lastVolumeKey = `${target}:${this.lastMuted}`;
+              this.winLastVolume = { level: target, muted: this.lastMuted, available: true };
+            } else {
+              const script = path.join(this.helpersDir, 'win-system.ps1');
+              await this.runHelper(
+                'powershell.exe',
+                [
+                  '-NoProfile',
+                  '-ExecutionPolicy',
+                  'Bypass',
+                  '-File',
+                  script,
+                  '-Action',
+                  'set-volume',
+                  '-Value',
+                  String(target),
+                ],
+                4000,
+              );
+              this.lastMuted = target === 0 ? this.lastMuted : false;
+              this.lastVolumeKey = `${target}:${this.lastMuted}`;
+            }
           }
         } catch {
           // ignore transient audio errors
@@ -810,6 +1099,20 @@ export class SystemBridge {
         return vol;
       }
       if (process.platform === 'win32') {
+        if (
+          this.winNativeVolReady &&
+          this.winMediaProc?.stdin &&
+          !this.winMediaProc.killed &&
+          !this.winMediaProc.stdin.destroyed
+        ) {
+          this.winMediaProc.stdin.write('mute\n');
+          const nextMuted = !this.lastMuted;
+          const level = this.winLastVolume?.level ?? 50;
+          this.lastMuted = nextMuted;
+          this.lastVolumeKey = `${level}:${nextMuted}`;
+          this.winLastVolume = { level, muted: nextMuted, available: true };
+          return { ...this.winLastVolume };
+        }
         const script = path.join(this.helpersDir, 'win-system.ps1');
         const raw = await this.runHelper(
           'powershell.exe',
@@ -819,6 +1122,7 @@ export class SystemBridge {
         const vol = JSON.parse(raw) as VolumeState;
         this.lastMuted = vol.muted;
         this.lastVolumeKey = `${vol.level}:${vol.muted}`;
+        this.winLastVolume = vol;
         return vol;
       }
     } catch {
@@ -897,7 +1201,22 @@ export class SystemBridge {
     this.lastBrightnessLevel = clamped;
     this.suppressBrightnessEchoUntil = Date.now() + 700;
 
-    // Fast path on Linux: persistent D-Bus helper (~0.22ms, 0% CPU, zero forks!)
+    // Fast path on Linux: unified daemon or standalone D-Bus helper (~0.22ms, 0% CPU, zero forks!)
+    if (
+      process.platform === 'linux' &&
+      this.unifiedLinuxReady &&
+      this.unifiedBrightReady &&
+      this.unifiedLinuxProc?.stdin &&
+      !this.unifiedLinuxProc.killed &&
+      !this.unifiedLinuxProc.stdin.destroyed
+    ) {
+      try {
+        this.unifiedLinuxProc.stdin.write(`BRIGHT ${clamped}\n`);
+        return { level: clamped, available: true };
+      } catch {
+        this.unifiedBrightReady = false;
+      }
+    }
     if (
       process.platform === 'linux' &&
       this.brightnessReady &&
@@ -1064,22 +1383,27 @@ export class SystemBridge {
       batteryCharging = b.charging;
     } else if (process.platform === 'win32') {
       const now = Date.now();
-      if (!this.winBatteryCache || now - this.winBatteryCache.ts > 10_000) {
-        try {
-          const script = path.join(this.helpersDir, 'win-system.ps1');
-          const raw = await this.runHelper(
-            'powershell.exe',
-            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'get-battery'],
-            3500,
-          );
-          const parsed = JSON.parse(raw) as { pct: number | null; charging: boolean };
-          this.winBatteryCache = { ts: now, pct: parsed.pct, charging: !!parsed.charging };
-        } catch {
-          this.winBatteryCache = { ts: now, pct: null, charging: false };
+      if (this.winNativeBatReady && this.winBatteryCache) {
+        batteryPct = this.winBatteryCache.pct;
+        batteryCharging = this.winBatteryCache.charging;
+      } else {
+        if (!this.winBatteryCache || now - this.winBatteryCache.ts > 10_000) {
+          try {
+            const script = path.join(this.helpersDir, 'win-system.ps1');
+            const raw = await this.runHelper(
+              'powershell.exe',
+              ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'get-battery'],
+              3500,
+            );
+            const parsed = JSON.parse(raw) as { pct: number | null; charging: boolean };
+            this.winBatteryCache = { ts: now, pct: parsed.pct, charging: !!parsed.charging };
+          } catch {
+            this.winBatteryCache = { ts: now, pct: null, charging: false };
+          }
         }
+        batteryPct = this.winBatteryCache.pct;
+        batteryCharging = this.winBatteryCache.charging;
       }
-      batteryPct = this.winBatteryCache.pct;
-      batteryCharging = this.winBatteryCache.charging;
     }
 
     // 4. Mic mute state
@@ -1329,6 +1653,44 @@ export class SystemBridge {
 
   private syncLinuxAudioMeter(playing: boolean) {
     if (process.platform !== 'linux' || this.stopped) return;
+
+    // Preferred: unified Linux daemon (0 extra Python processes!)
+    if (
+      this.unifiedLinuxReady &&
+      this.unifiedLinuxProc?.stdin &&
+      !this.unifiedLinuxProc.killed &&
+      !this.unifiedLinuxProc.stdin.destroyed
+    ) {
+      if (playing) {
+        if (this.linuxAudioStopTimer) {
+          clearTimeout(this.linuxAudioStopTimer);
+          this.linuxAudioStopTimer = null;
+        }
+        if (!this.unifiedAudioActive) {
+          this.unifiedAudioActive = true;
+          try {
+            this.unifiedLinuxProc.stdin.write('AUDIO 1\n');
+          } catch {
+            this.unifiedAudioActive = false;
+          }
+        }
+      } else if (this.unifiedAudioActive && !this.linuxAudioStopTimer) {
+        this.linuxAudioStopTimer = setTimeout(() => {
+          this.linuxAudioStopTimer = null;
+          this.unifiedAudioActive = false;
+          try {
+            if (this.unifiedLinuxProc?.stdin && !this.unifiedLinuxProc.stdin.destroyed) {
+              this.unifiedLinuxProc.stdin.write('AUDIO 0\n');
+            }
+          } catch {
+            // ignore
+          }
+          this.onAudioLevelCb?.({ level: 0, beat: 0 });
+        }, 1200);
+      }
+      return;
+    }
+
     if (playing) {
       if (this.linuxAudioStopTimer) {
         clearTimeout(this.linuxAudioStopTimer);
@@ -1389,6 +1751,13 @@ export class SystemBridge {
   async startWatchers(callbacks: BridgeCallbacks) {
     this.onMediaCb = callbacks.onMedia;
     this.onAudioLevelCb = callbacks.onAudioLevel ?? null;
+    this.onVolumeCb = callbacks.onVolume;
+    this.onNotificationCb = callbacks.onNotification;
+    this.onBatteryCb = callbacks.onBattery;
+
+    if (process.platform === 'linux') {
+      await this.unifiedReadyPromise;
+    }
     if (this.lastLiveMedia) {
       this.emitMediaWithNonBlockingArt(this.lastLiveMedia);
     }
@@ -1477,76 +1846,86 @@ export class SystemBridge {
         const initBat = this.readLinuxBattery();
         this.evaluateBatteryState(initBat.pct, initBat.charging, callbacks.onBattery);
 
-        try {
-          const udev = spawn(
-            'udevadm',
-            ['monitor', '--kernel', '--subsystem-match=power_supply'],
-            { stdio: ['ignore', 'pipe', 'ignore'] },
-          );
-          udev.stdout?.on('data', (chunk: Buffer) => {
-            if (chunk.toString('utf8').includes('power_supply')) {
-              const b = this.readLinuxBattery();
-              this.evaluateBatteryState(b.pct, b.charging, callbacks.onBattery);
-            }
-          });
-          udev.on('error', () => {});
-          this.watchers.push(udev);
-        } catch {
-          // fallback timer below handles it
+        // Only spawn separate udevadm if unified daemon netlink monitor is unavailable
+        if (!this.unifiedPowerReady) {
+          try {
+            const udev = spawn(
+              'udevadm',
+              ['monitor', '--kernel', '--subsystem-match=power_supply'],
+              { stdio: ['ignore', 'pipe', 'ignore'] },
+            );
+            udev.stdout?.on('data', (chunk: Buffer) => {
+              if (chunk.toString('utf8').includes('power_supply')) {
+                const b = this.readLinuxBattery();
+                this.evaluateBatteryState(b.pct, b.charging, callbacks.onBattery);
+              }
+            });
+            udev.on('error', () => {});
+            this.watchers.push(udev);
+          } catch {
+            // fallback timer below handles it
+          }
         }
 
-        // Low-frequency safety fallback (10s) for gradual percentage drops (20% / 10%)
+        // Low-frequency safety fallback (12s) for gradual percentage drops (20% / 10%)
         const batInterval = setInterval(() => {
           const b = this.readLinuxBattery();
           this.evaluateBatteryState(b.pct, b.charging, callbacks.onBattery);
-        }, 10_000);
+        }, 12_000);
         this.timers.push(batInterval);
       }
 
-      // 4. Desktop notifications monitor via D-Bus BecomeMonitor
-      try {
-        const script = path.join(this.helpersDir, 'linux-notify-watch.py');
-        const notifProc = spawn('python3', [script], { stdio: ['ignore', 'pipe', 'ignore'] });
-        let buffer = '';
-        notifProc.stdout?.on('data', (chunk: Buffer) => {
-          buffer += chunk.toString('utf8');
-          const lines = buffer.split('\n');
-          buffer = lines.pop() ?? '';
-          for (const line of lines) {
-            if (!line.trim()) continue;
-            try {
-              const data = JSON.parse(line) as {
-                appName: string;
-                title: string;
-                body: string;
-                timestamp: number;
-              };
-              callbacks.onNotification({
-                id: `${data.timestamp}-${Math.random().toString(36).slice(2, 7)}`,
-                appName: data.appName,
-                title: data.title,
-                body: data.body,
-                timestamp: data.timestamp || Date.now(),
-                read: false,
-              });
-            } catch {
-              // ignore malformed lines
+      // 4. Desktop notifications monitor fallback (skipped when unified daemon handles BecomeMonitor!)
+      if (!this.unifiedNotifReady) {
+        try {
+          const script = path.join(this.helpersDir, 'linux-notify-watch.py');
+          const notifProc = spawn('python3', [script], { stdio: ['ignore', 'pipe', 'ignore'] });
+          let buffer = '';
+          notifProc.stdout?.on('data', (chunk: Buffer) => {
+            buffer += chunk.toString('utf8');
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              try {
+                const data = JSON.parse(line) as {
+                  appName: string;
+                  title: string;
+                  body: string;
+                  timestamp: number;
+                };
+                callbacks.onNotification({
+                  id: `${data.timestamp}-${Math.random().toString(36).slice(2, 7)}`,
+                  appName: data.appName,
+                  title: data.title,
+                  body: data.body,
+                  timestamp: data.timestamp || Date.now(),
+                  read: false,
+                });
+              } catch {
+                // ignore malformed lines
+              }
             }
-          }
-        });
-        notifProc.on('error', () => {});
-        this.watchers.push(notifProc);
-      } catch {
-        // ignore
+          });
+          notifProc.on('error', () => {});
+          this.watchers.push(notifProc);
+        } catch {
+          // ignore
+        }
       }
     } else if (process.platform === 'win32') {
-      // On Windows, poll volume & brightness non-overlapping every 1.4s for hardware key HUD
+      // Native aura-win-media.exe pushes VOL & BAT with 0 PowerShell spawns!
+      // Only fall back to PowerShell if native daemon isn't running, and ONLY poll brightness on laptops!
+      const winHasBacklight = initBright.available;
       let winPollBusy = false;
       const winPoll = setInterval(async () => {
         if (winPollBusy) return;
+        const needVol = !this.winNativeVolReady && Date.now() >= this.suppressVolumeEchoUntil;
+        const needBright = winHasBacklight && Date.now() >= this.suppressBrightnessEchoUntil;
+        if (!needVol && !needBright) return;
         winPollBusy = true;
         try {
-          if (Date.now() >= this.suppressVolumeEchoUntil) {
+          if (needVol) {
             const vol = await this.getVolume();
             const k = `${vol.level}:${vol.muted}`;
             if (vol.available && k !== this.lastVolumeKey) {
@@ -1554,7 +1933,7 @@ export class SystemBridge {
               callbacks.onVolume(vol);
             }
           }
-          if (Date.now() >= this.suppressBrightnessEchoUntil) {
+          if (needBright) {
             const br = await this.getBrightness();
             if (br.available && this.lastBrightnessLevel !== -1 && br.level !== this.lastBrightnessLevel) {
               this.lastBrightnessLevel = br.level;
@@ -1564,11 +1943,12 @@ export class SystemBridge {
         } finally {
           winPollBusy = false;
         }
-      }, 1400);
+      }, 2400);
       this.timers.push(winPoll);
 
-      // Gentle Windows battery watcher (every 4.5s)
+      // Gentle Windows battery fallback ONLY if native GetSystemPowerStatus isn't active
       const winBatPoll = setInterval(async () => {
+        if (this.winNativeBatReady) return;
         try {
           const script = path.join(this.helpersDir, 'win-system.ps1');
           const raw = await this.runHelper(
@@ -1582,7 +1962,7 @@ export class SystemBridge {
         } catch {
           // ignore
         }
-      }, 4500);
+      }, 5000);
       this.timers.push(winBatPoll);
     }
   }
@@ -1591,6 +1971,11 @@ export class SystemBridge {
     this.stopped = true;
     this.onMediaCb = null;
     this.onAudioLevelCb = null;
+    this.onVolumeCb = null;
+    this.onNotificationCb = null;
+    this.onBatteryCb = null;
+    this.imageCache.clear();
+    this.fallbackArtCache.clear();
     if (this.winMediaRestartTimer) {
       clearTimeout(this.winMediaRestartTimer);
       this.winMediaRestartTimer = null;
@@ -1609,6 +1994,24 @@ export class SystemBridge {
     }
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    if (this.unifiedLinuxProc) {
+      try {
+        this.unifiedLinuxProc.stdin?.write('quit\n');
+      } catch {
+        // ignore
+      }
+      try {
+        this.unifiedLinuxProc.kill();
+      } catch {
+        // ignore
+      }
+      this.unifiedLinuxProc = null;
+      this.unifiedLinuxReady = false;
+      this.unifiedBrightReady = false;
+      this.unifiedPowerReady = false;
+      this.unifiedNotifReady = false;
+      this.unifiedAudioActive = false;
+    }
     if (this.winMediaProc) {
       try {
         this.winMediaProc.stdin?.write('quit\n');

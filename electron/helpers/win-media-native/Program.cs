@@ -36,6 +36,26 @@ namespace AuraWinMedia
         private static double _lastEmittedPos = -1.0;
         private static DateTimeOffset _lastEmitUtc = DateTimeOffset.MinValue;
         private static volatile bool _isPlaying = false;
+        private static CoreAudioPeakMeter _peakMeter;
+        private static int _lastVolPct = -1;
+        private static int _lastVolMuted = -1;
+        private static int _lastBatPct = -99;
+        private static int _lastBatCharging = -1;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public uint BatteryLifeTime;
+            public uint BatteryFullLifeTime;
+        }
+
+        [DllImport("kernel32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
 
         private static void Main(string[] args)
         {
@@ -118,8 +138,29 @@ namespace AuraWinMedia
                 catch { }
             }, null, 4000, 4000);
 
-            // Real-time Core Audio peak meter (only samples while Playing -> 0% idle CPU!)
-            var peakMeter = new CoreAudioPeakMeter();
+            // Real-time Core Audio peak meter + volume + native Win32 power status (0 PowerShell spawns!)
+            _peakMeter = new CoreAudioPeakMeter();
+            EmitVolumeIfChanged(true);
+            EmitBatteryIfChanged(true);
+
+            var sysTimer = new Timer(delegate (object _)
+            {
+                try
+                {
+                    EmitVolumeIfChanged(false);
+                }
+                catch { }
+            }, null, 250, 250);
+
+            var batTimer = new Timer(delegate (object _)
+            {
+                try
+                {
+                    EmitBatteryIfChanged(false);
+                }
+                catch { }
+            }, null, 4000, 4000);
+
             double slowAvg = 0.08;
             double lastSentLvl = -1.0;
             double lastSentBeat = -1.0;
@@ -139,7 +180,9 @@ namespace AuraWinMedia
                         }
                         return;
                     }
-                    float rawPeak = peakMeter.GetPeak();
+                    var pm = _peakMeter;
+                    if (pm == null) return;
+                    float rawPeak = pm.GetPeak();
                     if (rawPeak < 0.004f)
                     {
                         if (!zeroSent)
@@ -172,9 +215,43 @@ namespace AuraWinMedia
 
             exitEvent.Wait();
             meterTimer.Dispose();
-            peakMeter.Dispose();
+            sysTimer.Dispose();
+            batTimer.Dispose();
+            _peakMeter.Dispose();
+            _peakMeter = null;
             heartbeat.Dispose();
             if (_debounceTimer != null) _debounceTimer.Dispose();
+        }
+
+        private static void EmitVolumeIfChanged(bool force)
+        {
+            var pm = _peakMeter;
+            if (pm == null) return;
+            int pct;
+            bool muted;
+            if (!pm.TryGetVolume(out pct, out muted)) return;
+            int mInt = muted ? 1 : 0;
+            if (force || pct != _lastVolPct || mInt != _lastVolMuted)
+            {
+                _lastVolPct = pct;
+                _lastVolMuted = mInt;
+                WriteLine("VOL " + pct.ToString(CultureInfo.InvariantCulture) + " " + mInt.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        private static void EmitBatteryIfChanged(bool force)
+        {
+            SYSTEM_POWER_STATUS sps;
+            if (!GetSystemPowerStatus(out sps)) return;
+            bool noBattery = ((sps.BatteryFlag & 128) != 0) || sps.BatteryLifePercent > 100;
+            int pct = noBattery ? -1 : (int)sps.BatteryLifePercent;
+            int charging = (sps.ACLineStatus == 1) ? 1 : 0;
+            if (force || pct != _lastBatPct || charging != _lastBatCharging)
+            {
+                _lastBatPct = pct;
+                _lastBatCharging = charging;
+                WriteLine("BAT " + pct.ToString(CultureInfo.InvariantCulture) + " " + charging.ToString(CultureInfo.InvariantCulture));
+            }
         }
 
         private static void OnCurrentSessionChanged(
@@ -338,6 +415,37 @@ namespace AuraWinMedia
                 if (cmd == "state")
                 {
                     await EmitLatestAsync(true);
+                    return;
+                }
+                if (cmd == "vol" && parts.Length > 1)
+                {
+                    int targetPct;
+                    if (_peakMeter != null && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out targetPct))
+                    {
+                        bool muted;
+                        if (_peakMeter.TrySetVolume(targetPct, out muted))
+                        {
+                            int clamped = Math.Max(0, Math.Min(100, targetPct));
+                            _lastVolPct = clamped;
+                            _lastVolMuted = muted ? 1 : 0;
+                            WriteLine("VOL " + clamped.ToString(CultureInfo.InvariantCulture) + " " + _lastVolMuted.ToString(CultureInfo.InvariantCulture));
+                        }
+                    }
+                    return;
+                }
+                if (cmd == "mute")
+                {
+                    if (_peakMeter != null)
+                    {
+                        int pct;
+                        bool muted;
+                        if (_peakMeter.TryToggleMute(out pct, out muted))
+                        {
+                            _lastVolPct = pct;
+                            _lastVolMuted = muted ? 1 : 0;
+                            WriteLine("VOL " + pct.ToString(CultureInfo.InvariantCulture) + " " + _lastVolMuted.ToString(CultureInfo.InvariantCulture));
+                        }
+                    }
                     return;
                 }
 
@@ -578,7 +686,7 @@ namespace AuraWinMedia
                     {
                         if (!ArtCache.ContainsKey(trackKey))
                         {
-                            if (ArtCacheOrder.Count >= 24)
+                            if (ArtCacheOrder.Count >= 12)
                             {
                                 string oldest = ArtCacheOrder.Dequeue();
                                 ArtCache.Remove(oldest);
@@ -611,7 +719,7 @@ namespace AuraWinMedia
         private static string CompressArtBytes(byte[] bytes)
         {
             string mime = GetMime(bytes);
-            if (bytes.Length <= 120000)
+            if (bytes.Length <= 60000)
             {
                 return "data:" + mime + ";base64," + Convert.ToBase64String(bytes);
             }
@@ -620,7 +728,7 @@ namespace AuraWinMedia
                 using (var inMs = new MemoryStream(bytes))
                 using (var img = Image.FromStream(inMs))
                 {
-                    double ratio = Math.Min(256.0 / img.Width, 256.0 / img.Height);
+                    double ratio = Math.Min(192.0 / img.Width, 192.0 / img.Height);
                     if (ratio > 1.0) ratio = 1.0;
                     int w = Math.Max(1, (int)Math.Round(img.Width * ratio));
                     int h = Math.Max(1, (int)Math.Round(img.Height * ratio));
@@ -728,7 +836,16 @@ namespace AuraWinMedia
         private IMMDeviceEnumerator _enumerator;
         private IMMDevice _device;
         private IAudioMeterInformation _meter;
+        private IAudioEndpointVolume _endpointVol;
         private DateTime _lastAcquireUtc = DateTime.MinValue;
+
+        private void EnsureAcquired()
+        {
+            if (_device == null || (DateTime.UtcNow - _lastAcquireUtc).TotalSeconds > 5.0)
+            {
+                Acquire();
+            }
+        }
 
         public float GetPeak()
         {
@@ -736,10 +853,7 @@ namespace AuraWinMedia
             {
                 try
                 {
-                    if (_meter == null || (DateTime.UtcNow - _lastAcquireUtc).TotalSeconds > 5.0)
-                    {
-                        Acquire();
-                    }
+                    EnsureAcquired();
                     if (_meter == null) return 0f;
                     float peak = 0f;
                     int hr = _meter.GetPeakValue(out peak);
@@ -758,6 +872,120 @@ namespace AuraWinMedia
             }
         }
 
+        public bool TryGetVolume(out int pct, out bool muted)
+        {
+            pct = 50;
+            muted = false;
+            lock (_lock)
+            {
+                try
+                {
+                    EnsureAcquired();
+                    if (_endpointVol == null) return false;
+                    float scalar = 0f;
+                    bool isMuted = false;
+                    int hr1 = _endpointVol.GetMasterVolumeLevelScalar(out scalar);
+                    int hr2 = _endpointVol.GetMute(out isMuted);
+                    if (hr1 != 0 || hr2 != 0)
+                    {
+                        ReleaseDevice();
+                        return false;
+                    }
+                    pct = Math.Max(0, Math.Min(100, (int)Math.Round(scalar * 100.0)));
+                    muted = isMuted;
+                    return true;
+                }
+                catch
+                {
+                    ReleaseDevice();
+                    return false;
+                }
+            }
+        }
+
+        public bool TrySetVolume(int pct, out bool muted)
+        {
+            muted = false;
+            lock (_lock)
+            {
+                try
+                {
+                    EnsureAcquired();
+                    if (_endpointVol == null) return false;
+                    int clamped = Math.Max(0, Math.Min(100, pct));
+                    Guid ctx = Guid.Empty;
+                    if (clamped > 0)
+                    {
+                        bool curMuted = false;
+                        if (_endpointVol.GetMute(out curMuted) == 0 && curMuted)
+                        {
+                            _endpointVol.SetMute(false, ref ctx);
+                        }
+                        muted = false;
+                    }
+                    else
+                    {
+                        bool curMuted = false;
+                        if (_endpointVol.GetMute(out curMuted) == 0)
+                        {
+                            muted = curMuted;
+                        }
+                    }
+                    int hr = _endpointVol.SetMasterVolumeLevelScalar((float)(clamped / 100.0), ref ctx);
+                    if (hr != 0)
+                    {
+                        ReleaseDevice();
+                        return false;
+                    }
+                    return true;
+                }
+                catch
+                {
+                    ReleaseDevice();
+                    return false;
+                }
+            }
+        }
+
+        public bool TryToggleMute(out int pct, out bool muted)
+        {
+            pct = 50;
+            muted = false;
+            lock (_lock)
+            {
+                try
+                {
+                    EnsureAcquired();
+                    if (_endpointVol == null) return false;
+                    bool curMuted = false;
+                    float scalar = 0f;
+                    int hr1 = _endpointVol.GetMute(out curMuted);
+                    int hr2 = _endpointVol.GetMasterVolumeLevelScalar(out scalar);
+                    if (hr1 != 0 || hr2 != 0)
+                    {
+                        ReleaseDevice();
+                        return false;
+                    }
+                    bool nextMuted = !curMuted;
+                    Guid ctx = Guid.Empty;
+                    int hr3 = _endpointVol.SetMute(nextMuted, ref ctx);
+                    if (hr3 != 0)
+                    {
+                        ReleaseDevice();
+                        return false;
+                    }
+                    pct = Math.Max(0, Math.Min(100, (int)Math.Round(scalar * 100.0)));
+                    muted = nextMuted;
+                    return true;
+                }
+                catch
+                {
+                    ReleaseDevice();
+                    return false;
+                }
+            }
+        }
+
         private void Acquire()
         {
             ReleaseDevice();
@@ -770,17 +998,31 @@ namespace AuraWinMedia
             int hr = _enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
             if (hr != 0 || dev == null) return;
             _device = dev;
-            Guid iid = typeof(IAudioMeterInformation).GUID;
-            object obj = null;
-            hr = _device.Activate(ref iid, 0x17u, IntPtr.Zero, out obj);
-            if (hr == 0 && obj != null)
+
+            Guid meterIid = typeof(IAudioMeterInformation).GUID;
+            object meterObj = null;
+            hr = _device.Activate(ref meterIid, 0x17u, IntPtr.Zero, out meterObj);
+            if (hr == 0 && meterObj != null)
             {
-                _meter = (IAudioMeterInformation)obj;
+                _meter = (IAudioMeterInformation)meterObj;
+            }
+
+            Guid volIid = typeof(IAudioEndpointVolume).GUID;
+            object volObj = null;
+            hr = _device.Activate(ref volIid, 0x17u, IntPtr.Zero, out volObj);
+            if (hr == 0 && volObj != null)
+            {
+                _endpointVol = (IAudioEndpointVolume)volObj;
             }
         }
 
         private void ReleaseDevice()
         {
+            if (_endpointVol != null)
+            {
+                try { Marshal.ReleaseComObject(_endpointVol); } catch { }
+                _endpointVol = null;
+            }
             if (_meter != null)
             {
                 try { Marshal.ReleaseComObject(_meter); } catch { }
@@ -854,6 +1096,39 @@ namespace AuraWinMedia
             int GetChannelsPeakValues(uint u32ChannelCount, [Out] float[] afPeakValues);
             [PreserveSig]
             int QueryHardwareSupport(out uint pdwHardwareSupportMask);
+        }
+
+        [ComImport]
+        [Guid("5CDF2C82-841E-4546-9722-0CF74078229A")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioEndpointVolume
+        {
+            [PreserveSig]
+            int RegisterControlChangeNotify(IntPtr pNotify);
+            [PreserveSig]
+            int UnregisterControlChangeNotify(IntPtr pNotify);
+            [PreserveSig]
+            int GetChannelCount(out uint pnChannelCount);
+            [PreserveSig]
+            int SetMasterVolumeLevel(float fLevelDB, ref Guid pguidEventContext);
+            [PreserveSig]
+            int SetMasterVolumeLevelScalar(float fLevel, ref Guid pguidEventContext);
+            [PreserveSig]
+            int GetMasterVolumeLevel(out float pfLevelDB);
+            [PreserveSig]
+            int GetMasterVolumeLevelScalar(out float pfLevel);
+            [PreserveSig]
+            int SetChannelVolumeLevel(uint nChannel, float fLevelDB, ref Guid pguidEventContext);
+            [PreserveSig]
+            int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, ref Guid pguidEventContext);
+            [PreserveSig]
+            int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
+            [PreserveSig]
+            int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
+            [PreserveSig]
+            int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, ref Guid pguidEventContext);
+            [PreserveSig]
+            int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
         }
     }
 }

@@ -455,12 +455,16 @@ export class AppUpdater {
         return true;
       }
 
-      // Linux .rpm / .deb -> open directly in Discover / GNOME Software!
+      // Linux .rpm / .deb -> open directly in Discover / GNOME Software and quit cleanly
+      // so the package manager replaces app.asar without leaving a stale deleted process!
       const errMsg = await shell.openPath(file);
       if (errMsg) {
         shell.showItemInFolder(file);
+        this.emit({ phase: 'downloaded' });
+        return true;
       }
-      this.emit({ phase: 'downloaded' });
+      this.onBeforeQuitForInstall();
+      setTimeout(() => app.quit(), 750);
       return true;
     } catch (err) {
       this.emit({

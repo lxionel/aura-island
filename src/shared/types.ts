@@ -231,6 +231,7 @@ export interface AuraAPI {
 
   // Media & System
   mediaControl: (action: 'play-pause' | 'next' | 'previous' | 'seek', value?: number) => Promise<void>;
+  openMusicApp: (app: 'spotify' | 'youtube-music') => void;
   setVolume: (level: number) => Promise<VolumeState>;
   toggleMute: () => Promise<VolumeState>;
   setBrightness: (level: number) => Promise<BrightnessState>;

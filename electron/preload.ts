@@ -34,6 +34,7 @@ const api: AuraAPI = {
   setAudioMeterActive: (active) => ipcRenderer.send('audio-meter:set', active),
 
   mediaControl: (action, value) => ipcRenderer.invoke('media:control', action, value),
+  openMusicApp: (app) => ipcRenderer.send('media:open-app', app),
   setVolume: (level) => ipcRenderer.invoke('volume:set', level),
   toggleMute: () => ipcRenderer.invoke('volume:toggle-mute'),
   setBrightness: (level) => ipcRenderer.invoke('brightness:set', level),

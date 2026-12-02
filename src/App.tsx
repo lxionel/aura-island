@@ -30,7 +30,6 @@ import {
 } from './shared/types';
 import { extractAccentPalette, formatDuration } from './utils/themes';
 import {
-  DEMO_TRACKS,
   playBatterySound,
   playFocusChime,
   playNotificationChime,
@@ -127,7 +126,6 @@ export const App: React.FC = () => {
 
   const [settings, setSettings] = useState<AuraSettings>(DEFAULT_SETTINGS);
   const [realMedia, setRealMedia] = useState<MediaInfo>(EMPTY_MEDIA);
-  const [demoTrack, setDemoTrack] = useState<MediaInfo>(DEMO_TRACKS[0].media);
   const [positionSec, setPositionSec] = useState(0);
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
@@ -185,11 +183,7 @@ export const App: React.FC = () => {
   // Clock & Date
   const [now, setNow] = useState(() => new Date());
 
-  const media = useMemo<MediaInfo>(() => {
-    if (realMedia.active && !settings.demoMode) return realMedia;
-    if (settings.demoMode) return demoTrack;
-    return realMedia;
-  }, [realMedia, settings.demoMode, demoTrack]);
+  const media = realMedia;
 
   // Persist local stores
   useEffect(() => {
@@ -402,21 +396,13 @@ export const App: React.FC = () => {
       setPositionSec((prev) => {
         const next = prev + dtSec;
         if (media.durationSec > 0 && next >= media.durationSec) {
-          return settings.demoMode ? 0 : media.durationSec;
+          return media.durationSec;
         }
         return next;
       });
     }, stepMs);
     return () => window.clearInterval(id);
-  }, [needsLyricsTick, needsMusicTick, media.durationSec, settings.demoMode]);
-
-  useEffect(() => {
-    if (settings.demoMode) {
-      setPositionSec(demoTrack.positionSec);
-      setLyrics(DEMO_TRACKS[0].lyrics);
-      setLyricsLoading(false);
-    }
-  }, [settings.demoMode, demoTrack.positionSec]);
+  }, [needsLyricsTick, needsMusicTick, media.durationSec]);
 
   // LRCLIB lyrics lookup:
   // - Keyed strictly on `trackKey` (never cancels/restarts when durationSec or album arrives 150ms later!)
@@ -442,11 +428,6 @@ export const App: React.FC = () => {
       setLyricsLoading(false);
       return;
     }
-    if (settings.demoMode) {
-      setLyrics(DEMO_TRACKS[0].lyrics);
-      setLyricsLoading(false);
-      return;
-    }
     if (!window.auraAPI) return;
     let cancelled = false;
     setLyrics(null);
@@ -463,7 +444,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [trackKey, lyricsRetryNonce, settings.demoMode]);
+  }, [trackKey, lyricsRetryNonce]);
 
   // Dynamic vibrant bi-chromatic album-art palette extraction for living ambient glow
   useEffect(() => {
@@ -545,19 +526,6 @@ export const App: React.FC = () => {
     action: 'play-pause' | 'next' | 'previous' | 'seek',
     value?: number,
   ) => {
-    if (settings.demoMode) {
-      if (action === 'play-pause') {
-        setDemoTrack((prev) => ({
-          ...prev,
-          status: prev.status === 'Playing' ? 'Paused' : 'Playing',
-        }));
-      } else if (action === 'seek' && typeof value === 'number') {
-        setPositionSec(value);
-      } else {
-        setPositionSec(0);
-      }
-      return;
-    }
     if (action === 'seek' && typeof value === 'number') {
       localPosRef.current = value;
       setPositionSec(value);
@@ -1455,7 +1423,7 @@ export const App: React.FC = () => {
                   onControl={handleMediaControl}
                   onVolumeChange={handleVolumeChange}
                   onToggleMute={handleToggleMute}
-                  onEnableDemo={() => window.auraAPI?.saveSettings({ demoMode: true })}
+                  onOpenMusicApp={(app) => window.auraAPI?.openMusicApp(app)}
                 />
               )}
 

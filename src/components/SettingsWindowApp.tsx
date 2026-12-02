@@ -676,14 +676,6 @@ export const SettingsWindowApp: React.FC = () => {
                       onChange={(v) => updateSetting({ showLyricsPanel: v })}
                     />,
                   )}
-                  {row(
-                    'Modo Demo',
-                    'Simula una canción con letras sincronizadas para pruebas',
-                    <GreenToggle
-                      checked={settings.demoMode}
-                      onChange={(v) => updateSetting({ demoMode: v })}
-                    />,
-                  )}
                 </div>
               )}
 

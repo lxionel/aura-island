@@ -353,6 +353,7 @@ function loadSettingsFromDisk(): { settings: AuraSettings; isFirstRun: boolean }
     const migratedPages = migrateEnabledPages(parsed.enabledPages, parsed.knownPages);
     const next: AuraSettings = {
       ...merged,
+      demoMode: false,
       enabledPages: migratedPages,
       knownPages: [...ALL_NOTCH_PAGES],
       firstRunDone: true,
@@ -1264,6 +1265,49 @@ function registerIpc() {
       }
     },
   );
+
+  ipcMain.on('media:open-app', (_e, target: 'spotify' | 'youtube-music') => {
+    setExpandedState(false);
+    if (target === 'youtube-music') {
+      void shell.openExternal('https://music.youtube.com');
+      return;
+    }
+    if (process.platform === 'linux') {
+      const nativeBins = ['/usr/bin/spotify', '/usr/local/bin/spotify', '/snap/bin/spotify'];
+      for (const bin of nativeBins) {
+        if (withNoAsar(() => fs.existsSync(bin))) {
+          try {
+            const child = spawn(bin, [], { detached: true, stdio: 'ignore' });
+            child.on('error', () => {});
+            child.unref();
+            return;
+          } catch {
+            // try next
+          }
+        }
+      }
+      const flatpakDirs = [
+        '/var/lib/flatpak/app/com.spotify.Client',
+        path.join(os.homedir(), '.local', 'share', 'flatpak', 'app', 'com.spotify.Client'),
+      ];
+      if (flatpakDirs.some((d) => withNoAsar(() => fs.existsSync(d)))) {
+        try {
+          const child = spawn('flatpak', ['run', 'com.spotify.Client'], {
+            detached: true,
+            stdio: 'ignore',
+          });
+          child.on('error', () => {});
+          child.unref();
+          return;
+        } catch {
+          // fallback below
+        }
+      }
+    }
+    void shell.openExternal('spotify:').catch(() => {
+      void shell.openExternal('https://open.spotify.com');
+    });
+  });
 
   ipcMain.handle('volume:set', async (_e, level: number) => {
     if (!bridge) return { level, muted: false, available: false };

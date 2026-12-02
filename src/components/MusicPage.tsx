@@ -4,14 +4,21 @@ import {
   FastForward,
   Pause,
   Play,
+  PlayCircle,
   Rewind,
-  Sparkles,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import type { LyricsResult, MediaInfo, VolumeState } from '../shared/types';
 import { formatDuration } from '../utils/themes';
 import { NotificationRingBadge, TinyWaveform } from './NotchAtoms';
+
+/** Clean minimal Spotify wave emblem */
+const SpotifyIcon: React.FC<{ className?: string }> = ({ className = 'w-3.5 h-3.5' }) => (
+  <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+    <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm4.59 14.42a.75.75 0 0 1-1.03.25c-2.82-1.72-6.37-2.11-10.55-1.15a.75.75 0 0 1-.33-1.46c4.57-1.05 8.5-.6 11.66 1.33a.75.75 0 0 1 .25 1.03Zm1.22-2.73a.94.94 0 0 1-1.29.31c-3.23-1.99-8.15-2.56-11.97-1.4a.94.94 0 1 1-.55-1.8c4.37-1.33 9.79-.68 13.5 1.6a.94.94 0 0 1 .31 1.29Zm.11-2.84C14.05 8.55 7.66 8.34 3.96 9.46a1.12 1.12 0 1 1-.65-2.15c4.25-1.29 11.31-1.04 15.77 1.61a1.12 1.12 0 1 1-1.16 1.93Z" />
+  </svg>
+);
 
 /** Clean Nusa-style speech-bubble quote icon: pure white solid when active, crisp white outline when off */
 const LyricsBubbleIcon: React.FC<{ active: boolean }> = ({ active }) =>
@@ -58,7 +65,7 @@ interface MusicPageProps {
   onControl: (action: 'play-pause' | 'next' | 'previous' | 'seek', value?: number) => void;
   onVolumeChange: (level: number) => void;
   onToggleMute: () => void;
-  onEnableDemo: () => void;
+  onOpenMusicApp: (app: 'spotify' | 'youtube-music') => void;
 }
 
 export const MusicPage: React.FC<MusicPageProps> = ({
@@ -77,7 +84,7 @@ export const MusicPage: React.FC<MusicPageProps> = ({
   onControl,
   onVolumeChange,
   onToggleMute,
-  onEnableDemo,
+  onOpenMusicApp,
 }) => {
   const [showVolBar, setShowVolBar] = useState(false);
 
@@ -101,24 +108,39 @@ export const MusicPage: React.FC<MusicPageProps> = ({
           <TinyWaveform playing={false} />
         </div>
 
-        <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-2xl bg-white/[0.04] my-1">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-white/[0.07] flex items-center justify-center shrink-0 text-rose-400">
-              <Disc3 className="w-5 h-5" />
+        <div className="flex flex-col gap-2 my-auto">
+          <div className="flex items-center gap-2.5 px-3 py-2 rounded-2xl bg-white/[0.04] border border-white/[0.06]">
+            <div className="w-9 h-9 rounded-xl bg-white/[0.06] flex items-center justify-center shrink-0 text-white/60">
+              <Disc3 className="w-4.5 h-4.5" />
             </div>
             <div className="min-w-0">
-              <p className="text-[12.5px] font-semibold text-white truncate">Sin música reproduciéndose</p>
-              <p className="text-[11px] text-white/45 truncate">Abre Spotify, YouTube Music o VLC</p>
+              <p className="text-[12.5px] font-semibold text-white truncate leading-tight">
+                Sin música activa
+              </p>
+              <p className="text-[10.5px] text-white/45 truncate mt-0.5">
+                Abre tu reproductor para controlar y ver letras
+              </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onEnableDemo}
-            className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-[11px] font-semibold bg-white/10 hover:bg-white/18 text-white cursor-pointer transition"
-          >
-            <Sparkles className="w-3 h-3 text-rose-400" />
-            Demo
-          </button>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => onOpenMusicApp('spotify')}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-semibold bg-[#1DB954]/16 hover:bg-[#1DB954]/26 border border-[#1DB954]/30 text-white cursor-pointer transition active:scale-[0.98]"
+            >
+              <SpotifyIcon className="w-3.5 h-3.5 text-[#1DB954] shrink-0" />
+              Abrir Spotify
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenMusicApp('youtube-music')}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-semibold bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-white/85 hover:text-white cursor-pointer transition active:scale-[0.98]"
+            >
+              <PlayCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              YouTube Music
+            </button>
+          </div>
         </div>
       </div>
     );

@@ -59,15 +59,24 @@ export class SystemBridge {
   private lowAlert20Sent = false;
   private lowAlert10Sent = false;
 
-  // Persistent Linux MPRIS daemon (eliminates 50 python forks/minute -> 0 forks, <1ms!)
+  // Persistent Linux MPRIS daemon (0 forks + real-time D-Bus PropertiesChanged push!)
   private mprisProc: ChildProcess | null = null;
   private mprisReady = false;
+  private mprisEventsEnabled = false;
   private mprisReqSeq = 0;
   private mprisPending = new Map<
     number,
     { resolve: (val: string) => void; timer: NodeJS.Timeout }
   >();
+  // Persistent Windows SMTC daemon (loads WinRT once -> 0 PowerShell re-spawns, <1ms commands!)
+  private winMediaProc: ChildProcess | null = null;
+  private winMediaReady = false;
+  private winMediaRestartTimer: NodeJS.Timeout | null = null;
+  private lastLiveMedia: MediaInfo | null = null;
+  private onMediaCb: ((media: MediaInfo) => void) | null = null;
+  private artFetchSeq = 0;
   private mediaPollBusy = false;
+  private stopped = false;
 
   // Single-flight coalescing queues + echo suppression (ZERO subprocess pileup & ZERO slider bounce!)
   private volumeInFlight = false;
@@ -88,6 +97,72 @@ export class SystemBridge {
     this.sampleCpuTotals();
     this.startBrightnessHelper();
     this.startMprisDaemon();
+    this.startWinMediaDaemon();
+  }
+
+  hasLiveMediaEvents(): boolean {
+    return this.mprisEventsEnabled || this.winMediaReady;
+  }
+
+  private emitMediaWithNonBlockingArt(rawMedia: MediaInfo) {
+    const m: MediaInfo = { ...rawMedia };
+    const trackSig = `${m.title}|${m.artist}`.toLowerCase();
+
+    let needsRemoteInline = false;
+    let needsFallbackArt = false;
+
+    if (m.artUrl && m.artUrl.startsWith('http')) {
+      const cached = this.imageCache.get(m.artUrl);
+      if (cached) {
+        m.artUrl = cached;
+      } else {
+        needsRemoteInline = true;
+      }
+    } else if (!m.artUrl && m.active && m.title) {
+      const cleanKey = this.getFallbackArtCacheKey(m.title, m.artist);
+      if (cleanKey && this.fallbackArtCache.has(cleanKey)) {
+        m.artUrl = this.fallbackArtCache.get(cleanKey) || '';
+      } else {
+        needsFallbackArt = true;
+      }
+    }
+
+    this.lastLiveMedia = m;
+
+    const key = `${m.active}|${m.status}|${m.title}|${m.artist}|${Math.floor(m.positionSec)}|${m.artUrl ? m.artUrl.length : 0}`;
+    if (key !== this.lastMediaKey) {
+      this.lastMediaKey = key;
+      this.onMediaCb?.(m);
+    }
+
+    // Resolve remote/fallback art in background WITHOUT blocking song change or lyrics start!
+    if (needsRemoteInline && m.artUrl) {
+      const remoteUrl = m.artUrl;
+      const seq = ++this.artFetchSeq;
+      void this.inlineRemoteImage(remoteUrl).then((inlined) => {
+        if (this.stopped || seq !== this.artFetchSeq) return;
+        if (!inlined || inlined === remoteUrl) return;
+        if (!this.lastLiveMedia) return;
+        const curSig = `${this.lastLiveMedia.title}|${this.lastLiveMedia.artist}`.toLowerCase();
+        if (curSig !== trackSig) return;
+        const updated: MediaInfo = { ...this.lastLiveMedia, artUrl: inlined };
+        this.lastLiveMedia = updated;
+        this.lastMediaKey = `${updated.active}|${updated.status}|${updated.title}|${updated.artist}|${Math.floor(updated.positionSec)}|${updated.artUrl.length}`;
+        this.onMediaCb?.(updated);
+      });
+    } else if (needsFallbackArt) {
+      const seq = ++this.artFetchSeq;
+      void this.fetchFallbackAlbumArt(m.title, m.artist).then((foundArt) => {
+        if (this.stopped || seq !== this.artFetchSeq || !foundArt) return;
+        if (!this.lastLiveMedia) return;
+        const curSig = `${this.lastLiveMedia.title}|${this.lastLiveMedia.artist}`.toLowerCase();
+        if (curSig !== trackSig || this.lastLiveMedia.artUrl) return;
+        const updated: MediaInfo = { ...this.lastLiveMedia, artUrl: foundArt };
+        this.lastLiveMedia = updated;
+        this.lastMediaKey = `${updated.active}|${updated.status}|${updated.title}|${updated.artist}|${Math.floor(updated.positionSec)}|${updated.artUrl.length}`;
+        this.onMediaCb?.(updated);
+      });
+    }
   }
 
   private startMprisDaemon() {
@@ -105,8 +180,18 @@ export class SystemBridge {
         for (const rawLine of lines) {
           const line = rawLine.trim();
           if (!line) continue;
-          if (line === 'READY') {
+          if (line === 'READY' || line === 'READY EVENTS') {
             this.mprisReady = true;
+            this.mprisEventsEnabled = line === 'READY EVENTS';
+            continue;
+          }
+          if (line.startsWith('EVT ')) {
+            try {
+              const parsed = JSON.parse(line.slice(4)) as MediaInfo;
+              this.emitMediaWithNonBlockingArt(parsed);
+            } catch {
+              // ignore malformed event line
+            }
             continue;
           }
           const sp = line.indexOf(' ');
@@ -123,6 +208,7 @@ export class SystemBridge {
       });
       const reset = () => {
         this.mprisReady = false;
+        this.mprisEventsEnabled = false;
         this.mprisProc = null;
         for (const [, entry] of this.mprisPending) {
           clearTimeout(entry.timer);
@@ -134,7 +220,62 @@ export class SystemBridge {
       proc.on('error', reset);
     } catch {
       this.mprisReady = false;
+      this.mprisEventsEnabled = false;
       this.mprisProc = null;
+    }
+  }
+
+  private startWinMediaDaemon() {
+    if (process.platform !== 'win32' || this.stopped) return;
+    try {
+      const script = path.join(this.helpersDir, 'win-media-daemon.ps1');
+      if (!fs.existsSync(script)) return;
+      const proc = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script],
+        {
+          stdio: ['pipe', 'pipe', 'ignore'],
+          windowsHide: true,
+        },
+      );
+      this.winMediaProc = proc;
+      let buf = '';
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          if (line === 'READY' || line === 'READY EVENTS') {
+            this.winMediaReady = true;
+            continue;
+          }
+          if (line.startsWith('EVT ')) {
+            try {
+              const parsed = JSON.parse(line.slice(4)) as MediaInfo;
+              this.emitMediaWithNonBlockingArt(parsed);
+            } catch {
+              // ignore malformed event line
+            }
+          }
+        }
+      });
+      const reset = () => {
+        this.winMediaReady = false;
+        this.winMediaProc = null;
+        if (!this.stopped && !this.winMediaRestartTimer) {
+          this.winMediaRestartTimer = setTimeout(() => {
+            this.winMediaRestartTimer = null;
+            this.startWinMediaDaemon();
+          }, 3000);
+        }
+      };
+      proc.on('exit', reset);
+      proc.on('error', reset);
+    } catch {
+      this.winMediaReady = false;
+      this.winMediaProc = null;
     }
   }
 
@@ -397,14 +538,20 @@ export class SystemBridge {
     }
   }
 
-  private async fetchFallbackAlbumArt(title: string, artist: string): Promise<string> {
+  private getFallbackArtCacheKey(title: string, artist: string): string {
     const cleanTitle = (title || '')
       .replace(/\s*[\[(](?:official|video|audio|lyric|lyrics|hd|4k|remaster|feat\.|ft\.)[^)\]]*[\])]/gi, '')
       .trim();
     const cleanArtist = (artist || '').split(',')[0].split(' - ')[0].trim();
     if (!cleanTitle) return '';
+    return `${cleanTitle}|${cleanArtist}`.toLowerCase();
+  }
 
-    const key = `${cleanTitle}|${cleanArtist}`.toLowerCase();
+  private async fetchFallbackAlbumArt(title: string, artist: string): Promise<string> {
+    const key = this.getFallbackArtCacheKey(title, artist);
+    if (!key) return '';
+    const [cleanTitle, cleanArtist] = key.split('|');
+
     if (this.fallbackArtCache.has(key)) {
       return this.fallbackArtCache.get(key) || '';
     }
@@ -440,6 +587,9 @@ export class SystemBridge {
 
   async getMediaState(): Promise<MediaInfo> {
     try {
+      if (process.platform === 'win32' && this.winMediaReady && this.lastLiveMedia) {
+        return { ...this.lastLiveMedia };
+      }
       let raw = '';
       if (process.platform === 'linux') {
         raw = await this.sendMprisDaemon('state');
@@ -458,10 +608,15 @@ export class SystemBridge {
       if (!raw) return { ...EMPTY_MEDIA, updatedAt: Date.now() };
       const parsed = JSON.parse(raw) as MediaInfo;
       if (parsed.artUrl && parsed.artUrl.startsWith('http')) {
-        parsed.artUrl = await this.inlineRemoteImage(parsed.artUrl);
+        const cached = this.imageCache.get(parsed.artUrl);
+        if (cached) parsed.artUrl = cached;
       } else if (!parsed.artUrl && parsed.active && parsed.title) {
-        parsed.artUrl = await this.fetchFallbackAlbumArt(parsed.title, parsed.artist);
+        const cleanKey = this.getFallbackArtCacheKey(parsed.title, parsed.artist);
+        if (cleanKey && this.fallbackArtCache.has(cleanKey)) {
+          parsed.artUrl = this.fallbackArtCache.get(cleanKey) || '';
+        }
       }
+      this.lastLiveMedia = parsed;
       return parsed;
     } catch {
       return { ...EMPTY_MEDIA, updatedAt: Date.now() };
@@ -483,6 +638,19 @@ export class SystemBridge {
           await this.runHelper('python3', args, 3000);
         }
       } else if (process.platform === 'win32') {
+        if (
+          this.winMediaReady &&
+          this.winMediaProc?.stdin &&
+          !this.winMediaProc.killed &&
+          !this.winMediaProc.stdin.destroyed
+        ) {
+          const line =
+            action === 'seek' && typeof value === 'number'
+              ? `${action} ${value}\n`
+              : `${action}\n`;
+          this.winMediaProc.stdin.write(line);
+          return;
+        }
         const script = path.join(this.helpersDir, 'win-media.ps1');
         const args = [
           '-NoProfile',
@@ -1114,23 +1282,33 @@ export class SystemBridge {
   }
 
   async startWatchers(callbacks: BridgeCallbacks) {
+    this.onMediaCb = callbacks.onMedia;
+    if (this.lastLiveMedia) {
+      this.emitMediaWithNonBlockingArt(this.lastLiveMedia);
+    }
+
     // Seed initial baseline so we don't fire fake HUD popups on startup
     const initVol = await this.getVolume();
     this.lastVolumeKey = `${initVol.level}:${initVol.muted}`;
     const initBright = await this.getBrightness();
     this.lastBrightnessLevel = initBright.level;
 
-    // Non-overlapping media poller (every 1.8s via 0-fork persistent daemon on Linux)
+    // Gentle heartbeat / fallback poller:
+    // - Windows with persistent daemon: 0 polls (daemon pushes EVT directly!)
+    // - Linux with D-Bus events: only resyncs playback position every 3.6s while Playing (0 idle work!)
+    // - Fallback (if daemon unavailable): polls every 1.8s
+    let heartbeatTick = 0;
     const mediaInterval = setInterval(async () => {
+      heartbeatTick++;
+      if (process.platform === 'win32' && this.winMediaReady) return;
+      if (process.platform === 'linux' && this.mprisEventsEnabled) {
+        if (this.lastLiveMedia?.status !== 'Playing' || heartbeatTick % 2 !== 0) return;
+      }
       if (this.mediaPollBusy) return;
       this.mediaPollBusy = true;
       try {
         const m = await this.getMediaState();
-        const key = `${m.active}|${m.status}|${m.title}|${m.artist}|${Math.floor(m.positionSec)}|${m.artUrl ? m.artUrl.length : 0}`;
-        if (key !== this.lastMediaKey) {
-          this.lastMediaKey = key;
-          callbacks.onMedia(m);
-        }
+        this.emitMediaWithNonBlockingArt(m);
       } finally {
         this.mediaPollBusy = false;
       }
@@ -1256,24 +1434,31 @@ export class SystemBridge {
         // ignore
       }
     } else if (process.platform === 'win32') {
-      // On Windows, poll volume & brightness gently every 900ms for hardware key HUD
+      // On Windows, poll volume & brightness non-overlapping every 1.4s for hardware key HUD
+      let winPollBusy = false;
       const winPoll = setInterval(async () => {
-        if (Date.now() >= this.suppressVolumeEchoUntil) {
-          const vol = await this.getVolume();
-          const k = `${vol.level}:${vol.muted}`;
-          if (vol.available && k !== this.lastVolumeKey) {
-            this.lastVolumeKey = k;
-            callbacks.onVolume(vol);
+        if (winPollBusy) return;
+        winPollBusy = true;
+        try {
+          if (Date.now() >= this.suppressVolumeEchoUntil) {
+            const vol = await this.getVolume();
+            const k = `${vol.level}:${vol.muted}`;
+            if (vol.available && k !== this.lastVolumeKey) {
+              this.lastVolumeKey = k;
+              callbacks.onVolume(vol);
+            }
           }
-        }
-        if (Date.now() >= this.suppressBrightnessEchoUntil) {
-          const br = await this.getBrightness();
-          if (br.available && this.lastBrightnessLevel !== -1 && br.level !== this.lastBrightnessLevel) {
-            this.lastBrightnessLevel = br.level;
-            callbacks.onBrightness(br);
+          if (Date.now() >= this.suppressBrightnessEchoUntil) {
+            const br = await this.getBrightness();
+            if (br.available && this.lastBrightnessLevel !== -1 && br.level !== this.lastBrightnessLevel) {
+              this.lastBrightnessLevel = br.level;
+              callbacks.onBrightness(br);
+            }
           }
+        } finally {
+          winPollBusy = false;
         }
-      }, 900);
+      }, 1400);
       this.timers.push(winPoll);
 
       // Gentle Windows battery watcher (every 4.5s)
@@ -1297,8 +1482,28 @@ export class SystemBridge {
   }
 
   stop() {
+    this.stopped = true;
+    this.onMediaCb = null;
+    if (this.winMediaRestartTimer) {
+      clearTimeout(this.winMediaRestartTimer);
+      this.winMediaRestartTimer = null;
+    }
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    if (this.winMediaProc) {
+      try {
+        this.winMediaProc.stdin?.write('quit\n');
+      } catch {
+        // ignore
+      }
+      try {
+        this.winMediaProc.kill();
+      } catch {
+        // ignore
+      }
+      this.winMediaProc = null;
+      this.winMediaReady = false;
+    }
     if (this.mprisProc) {
       try {
         this.mprisProc.kill();
@@ -1307,6 +1512,7 @@ export class SystemBridge {
       }
       this.mprisProc = null;
       this.mprisReady = false;
+      this.mprisEventsEnabled = false;
     }
     if (this.brightnessProc) {
       try {

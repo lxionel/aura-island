@@ -20,7 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { SystemBridge } from './services/systemBridge';
 import { AppUpdater } from './services/updater';
-import { fetchLyrics } from './services/webServices';
+import { fetchLyrics, initLyricsCache, prefetchLyrics } from './services/webServices';
 import {
   ALL_NOTCH_PAGES,
   migrateEnabledPages,
@@ -1020,8 +1020,10 @@ function registerIpc() {
     async (_e, action: 'play-pause' | 'next' | 'previous' | 'seek', value?: number) => {
       if (!bridge) return;
       await bridge.mediaControl(action, value);
-      const updated = await bridge.getMediaState();
-      broadcast('event:media', updated);
+      if (!bridge.hasLiveMediaEvents()) {
+        const updated = await bridge.getMediaState();
+        broadcast('event:media', updated);
+      }
     },
   );
 
@@ -1260,6 +1262,7 @@ function registerIpc() {
 app.whenReady().then(async () => {
   const loaded = loadSettingsFromDisk();
   settings = loaded.settings;
+  initLyricsCache(app.getPath('userData'));
 
   // First-launch onboarding for packaged builds: enable autostart once (user can disable anytime in Settings)
   if (loaded.isFirstRun && app.isPackaged && !getAutostartEnabled()) {
@@ -1308,8 +1311,19 @@ app.whenReady().then(async () => {
     broadcast('event:battery', ev);
   };
 
+  let lastPrefetchedTrackKey = '';
   await bridge.startWatchers({
-    onMedia: (media) => broadcast('event:media', media),
+    onMedia: (media) => {
+      // Prefetch lyrics at t=0ms in main process BEFORE IPC + React render roundtrip!
+      if (media.active && media.title && media.title !== 'Sin título') {
+        const key = `${media.title}::${media.artist}`.toLowerCase();
+        if (key !== lastPrefetchedTrackKey) {
+          lastPrefetchedTrackKey = key;
+          prefetchLyrics(media.title, media.artist, media.album, media.durationSec);
+        }
+      }
+      broadcast('event:media', media);
+    },
     onVolume: (volume) => {
       triggerTransientHud(1900);
       broadcast('event:volume', volume);

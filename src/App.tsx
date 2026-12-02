@@ -228,6 +228,10 @@ export const App: React.FC = () => {
   );
 
   // Single mount IPC wiring (NEVER re-subscribes!)
+  const localPosRef = useRef(0);
+  const lastMediaTrackRef = useRef('');
+  localPosRef.current = positionSec;
+
   useEffect(() => {
     if (!window.auraAPI) return;
     let mounted = true;
@@ -236,6 +240,10 @@ export const App: React.FC = () => {
       if (!mounted) return;
       setSettings(snap.settings);
       setRealMedia(snap.media);
+      lastMediaTrackRef.current = snap.media.active
+        ? `${snap.media.title}::${snap.media.artist}`.toLowerCase()
+        : '';
+      localPosRef.current = snap.media.positionSec;
       setPositionSec(snap.media.positionSec);
       setVolume(snap.volume);
       setBrightness(snap.brightness);
@@ -254,7 +262,19 @@ export const App: React.FC = () => {
       }),
       window.auraAPI.onMediaUpdate((m) => {
         setRealMedia(m);
-        setPositionSec(m.positionSec);
+        const nextTrack = m.active ? `${m.title}::${m.artist}`.toLowerCase() : '';
+        const trackChanged = nextTrack !== lastMediaTrackRef.current;
+        lastMediaTrackRef.current = nextTrack;
+        // Snap immediately on track change, pause/stop, or real seek (>1.2s drift);
+        // ignore minor player heartbeat jitter so lyrics never jump backward!
+        if (
+          trackChanged ||
+          m.status !== 'Playing' ||
+          Math.abs(m.positionSec - localPosRef.current) > 1.2
+        ) {
+          localPosRef.current = m.positionSec;
+          setPositionSec(m.positionSec);
+        }
       }),
       window.auraAPI.onVolumeUpdate((v) => {
         if (Date.now() < localVolUntilRef.current) return;
@@ -348,7 +368,7 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [expanded]);
 
-  // Smooth playback position interpolation:
+  // Drift-free playback position interpolation (performance.now() delta, 150ms when lyrics visible!)
   // ONLY runs when position/lyrics are actually visible on screen (0 idle React renders!)
   const needsLyricsTick =
     media.active &&
@@ -359,11 +379,14 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!needsLyricsTick && !needsMusicTick) return;
-    const stepMs = needsLyricsTick ? 300 : 1000;
-    const stepSec = stepMs / 1000;
+    const stepMs = needsLyricsTick ? 150 : 1000;
+    let lastTickTs = performance.now();
     const id = window.setInterval(() => {
+      const now = performance.now();
+      const dtSec = Math.max(0, Math.min(2, (now - lastTickTs) / 1000));
+      lastTickTs = now;
       setPositionSec((prev) => {
-        const next = prev + stepSec;
+        const next = prev + dtSec;
         if (media.durationSec > 0 && next >= media.durationSec) {
           return settings.demoMode ? 0 : media.durationSec;
         }
@@ -381,22 +404,42 @@ export const App: React.FC = () => {
     }
   }, [settings.demoMode, demoTrack.positionSec]);
 
-  // LRCLIB lyrics lookup
+  // LRCLIB lyrics lookup:
+  // - Keyed strictly on `trackKey` (never cancels/restarts when durationSec or album arrives 150ms later!)
+  // - Immediately clears stale previous-song lyrics on track change
+  // - Shares the in-flight Promise prefetched by main process at t=0ms!
   const trackKey = media.active ? `${media.title}::${media.artist}` : '';
+  const mediaMetaRef = useRef({
+    title: media.title,
+    artist: media.artist,
+    album: media.album,
+    durationSec: media.durationSec,
+  });
+  mediaMetaRef.current = {
+    title: media.title,
+    artist: media.artist,
+    album: media.album,
+    durationSec: media.durationSec,
+  };
+
   useEffect(() => {
-    if (!media.active) {
+    if (!trackKey) {
       setLyrics(null);
+      setLyricsLoading(false);
       return;
     }
     if (settings.demoMode) {
       setLyrics(DEMO_TRACKS[0].lyrics);
+      setLyricsLoading(false);
       return;
     }
     if (!window.auraAPI) return;
     let cancelled = false;
+    setLyrics(null);
     setLyricsLoading(true);
+    const { title, artist, album, durationSec } = mediaMetaRef.current;
     window.auraAPI
-      .fetchLyrics(media.title, media.artist, media.album, media.durationSec)
+      .fetchLyrics(title, artist, album, durationSec)
       .then((res) => {
         if (!cancelled) setLyrics(res);
       })
@@ -406,16 +449,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [
-    trackKey,
-    lyricsRetryNonce,
-    media.active,
-    media.album,
-    media.artist,
-    media.durationSec,
-    media.title,
-    settings.demoMode,
-  ]);
+  }, [trackKey, lyricsRetryNonce, settings.demoMode]);
 
   // Dynamic album-art color extraction for Split Lyrics glow (Image 1!)
   useEffect(() => {
@@ -506,7 +540,16 @@ export const App: React.FC = () => {
       }
       return;
     }
-    if (action === 'seek' && typeof value === 'number') setPositionSec(value);
+    if (action === 'seek' && typeof value === 'number') {
+      localPosRef.current = value;
+      setPositionSec(value);
+    } else if (action === 'play-pause') {
+      setRealMedia((prev) =>
+        prev.active
+          ? { ...prev, status: prev.status === 'Playing' ? 'Paused' : 'Playing' }
+          : prev,
+      );
+    }
     await window.auraAPI?.mediaControl(action, value);
   };
 

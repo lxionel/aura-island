@@ -182,7 +182,129 @@ def handle_command(bus, cmd: str, arg: str = ""):
     return {"ok": True}
 
 
+def emit_line(text: str):
+    try:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
+def run_event_daemon():
+    """Event-driven daemon: pushes 'EVT {json}' instantly on MPRIS PropertiesChanged
+    (track change, play/pause, seek) instead of waiting for the 1.8s poll."""
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    pending = {"src": None}
+    last_key = {"v": ""}
+
+    def push_state():
+        pending["src"] = None
+        try:
+            res = handle_command(bus, "state")
+        except Exception:
+            res = {**EMPTY_STATE, "updatedAt": int(time.time() * 1000)}
+        key = "|".join(
+            str(res.get(k, "")) for k in ("active", "status", "title", "artist", "artUrl")
+        ) + "|" + str(int(float(res.get("positionSec", 0)) // 2))
+        if key != last_key["v"]:
+            last_key["v"] = key
+            emit_line("EVT " + json.dumps(res, ensure_ascii=False))
+        return False
+
+    def schedule_push(delay_ms=35):
+        # Coalesce bursts of signals (players emit 3-6 per track change) into one read
+        if pending["src"] is not None:
+            GLib.source_remove(pending["src"])
+        pending["src"] = GLib.timeout_add(delay_ms, push_state)
+
+    def on_props_changed(iface, changed, invalidated, sender=None):
+        if iface == "org.mpris.MediaPlayer2.Player":
+            schedule_push()
+
+    def on_seeked(*_args, **_kw):
+        last_key["v"] = ""
+        schedule_push(10)
+
+    def on_name_owner(name, old, new):
+        if str(name).startswith("org.mpris.MediaPlayer2."):
+            schedule_push(120)
+
+    bus.add_signal_receiver(
+        on_props_changed,
+        signal_name="PropertiesChanged",
+        dbus_interface="org.freedesktop.DBus.Properties",
+        path="/org/mpris/MediaPlayer2",
+        sender_keyword="sender",
+    )
+    bus.add_signal_receiver(
+        on_seeked,
+        signal_name="Seeked",
+        dbus_interface="org.mpris.MediaPlayer2.Player",
+        path="/org/mpris/MediaPlayer2",
+    )
+    bus.add_signal_receiver(
+        on_name_owner,
+        signal_name="NameOwnerChanged",
+        dbus_interface="org.freedesktop.DBus",
+    )
+
+    loop = GLib.MainLoop()
+    stdin_fd = sys.stdin.fileno()
+    stdin_buf = {"v": b""}
+
+    def handle_line(line: str):
+        if not line:
+            return
+        if line == "quit":
+            loop.quit()
+            return
+        parts = line.split(" ", 2)
+        req_id = parts[0]
+        cmd = parts[1] if len(parts) > 1 else "state"
+        arg = parts[2] if len(parts) > 2 else ""
+        try:
+            res = handle_command(bus, cmd, arg)
+        except Exception:
+            res = {**EMPTY_STATE, "updatedAt": int(time.time() * 1000)} if cmd == "state" else {"ok": False}
+        emit_line(f"{req_id} {json.dumps(res, ensure_ascii=False)}")
+        if cmd != "state":
+            # Push the new track/status right away after next/prev/play-pause
+            schedule_push(60)
+
+    def on_stdin(source, condition):
+        if condition & (GLib.IO_HUP | GLib.IO_ERR) and not (condition & GLib.IO_IN):
+            loop.quit()
+            return False
+        try:
+            chunk = os.read(stdin_fd, 65536)
+        except Exception:
+            chunk = b""
+        if not chunk:
+            loop.quit()
+            return False
+        stdin_buf["v"] += chunk
+        *lines, rest = stdin_buf["v"].split(b"\n")
+        stdin_buf["v"] = rest
+        for raw in lines:
+            handle_line(raw.decode("utf-8", "ignore").strip())
+        return True
+
+    GLib.io_add_watch(stdin_fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_stdin)
+    emit_line("READY EVENTS")
+    schedule_push(0)
+    loop.run()
+
+
 def run_daemon():
+    try:
+        run_event_daemon()
+        return
+    except ImportError:
+        pass  # No python3-gobject: fall back to request/response polling daemon
     bus = dbus.SessionBus()
     sys.stdout.write("READY\n")
     sys.stdout.flush()

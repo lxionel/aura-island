@@ -85,6 +85,11 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
+    // If Discover / dnf / apt replaced our binary on disk while running, immediately hand off to the new version!
+    if (getDiskPackageStatus() === 'upgraded') {
+      relaunchIntoUpdatedPackage();
+      return;
+    }
     if (notchWindow && !notchWindow.isDestroyed()) {
       if (!notchWindow.isVisible()) notchWindow.showInactive();
       setExpandedState(!isExpanded, true);
@@ -137,6 +142,164 @@ let lastTrayUpdatePhase = '';
 let inputShapeProc: ChildProcess | null = null;
 let isQuitting = false;
 let keepAwakeBlockerId: number | null = null;
+
+// Linux installed-package (.rpm/.deb) hot-upgrade guard:
+// Watches /opt/Aura Island/resources via kernel inotify + /proc/self/exe so upgrading via Discover/dnf/apt
+// while Aura Island is running NEVER leaves a stale (deleted) app.asar process that renders raw JS!
+const IS_LINUX_INSTALLED_PKG =
+  process.platform === 'linux' && app.isPackaged && !process.env.APPIMAGE;
+let initialAsarPath = '';
+let initialAsarIno = 0;
+let initialExeIno = 0;
+let pkgWatchers: fs.FSWatcher[] = [];
+let pkgRelaunchTimer: NodeJS.Timeout | null = null;
+let pkgRelaunching = false;
+
+function withNoAsar<T>(fn: () => T): T {
+  const proc = process as NodeJS.Process & { noAsar?: boolean };
+  const prev = proc.noAsar;
+  proc.noAsar = true;
+  try {
+    return fn();
+  } finally {
+    proc.noAsar = prev;
+  }
+}
+
+function getDiskPackageStatus(): 'unchanged' | 'upgraded' | 'removed' {
+  if (!IS_LINUX_INSTALLED_PKG || !initialAsarPath) return 'unchanged';
+  try {
+    return withNoAsar(() => {
+      const exeExists = fs.existsSync(process.execPath);
+      const asarExists = fs.existsSync(initialAsarPath);
+      if (!exeExists || !asarExists) return 'removed';
+
+      const curAsarIno = fs.statSync(initialAsarPath).ino;
+      const curExeIno = fs.statSync(process.execPath).ino;
+      if (
+        (initialAsarIno > 0 && curAsarIno !== initialAsarIno) ||
+        (initialExeIno > 0 && curExeIno !== initialExeIno)
+      ) {
+        return 'upgraded';
+      }
+      try {
+        if (fs.readlinkSync('/proc/self/exe').includes(' (deleted)')) {
+          return 'upgraded';
+        }
+      } catch {
+        // ignore
+      }
+      return 'unchanged';
+    });
+  } catch {
+    return 'unchanged';
+  }
+}
+
+function closePkgWatchers() {
+  if (pkgRelaunchTimer) {
+    clearTimeout(pkgRelaunchTimer);
+    pkgRelaunchTimer = null;
+  }
+  for (const w of pkgWatchers) {
+    try {
+      w.close();
+    } catch {
+      // ignore
+    }
+  }
+  pkgWatchers = [];
+}
+
+function relaunchIntoUpdatedPackage(reopenSettingsSection?: string) {
+  if (pkgRelaunching) return;
+  pkgRelaunching = true;
+  isQuitting = true;
+  closePkgWatchers();
+  if (cursorTimer) clearTimeout(cursorTimer);
+  if (shrinkTimer) clearTimeout(shrinkTimer);
+  if (hudTimer) clearTimeout(hudTimer);
+  if (keepAwakeBlockerId !== null && powerSaveBlocker.isStarted(keepAwakeBlockerId)) {
+    powerSaveBlocker.stop(keepAwakeBlockerId);
+    keepAwakeBlockerId = null;
+  }
+  try {
+    inputShapeProc?.kill();
+  } catch {
+    // ignore
+  }
+  globalShortcut.unregisterAll();
+  updater?.stop();
+  bridge?.stop();
+  try {
+    app.releaseSingleInstanceLock();
+  } catch {
+    // ignore
+  }
+
+  const status = getDiskPackageStatus();
+  if (status === 'upgraded') {
+    const args = ['--ozone-platform=x11'];
+    if (reopenSettingsSection) {
+      args.push(`--open-settings=${reopenSettingsSection}`);
+    }
+    try {
+      const child = spawn(process.execPath, args, {
+        env: { ...process.env, MALLOC_ARENA_MAX: '2' },
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+    } catch {
+      // ignore spawn errors
+    }
+  }
+  app.exit(0);
+}
+
+function initLinuxPackageUpgradeGuard() {
+  if (!IS_LINUX_INSTALLED_PKG) return;
+  try {
+    initialAsarPath = app.getAppPath();
+    withNoAsar(() => {
+      if (fs.existsSync(initialAsarPath)) {
+        initialAsarIno = fs.statSync(initialAsarPath).ino;
+      }
+      if (fs.existsSync(process.execPath)) {
+        initialExeIno = fs.statSync(process.execPath).ino;
+      }
+    });
+
+    const scheduleCheck = () => {
+      if (pkgRelaunching || isQuitting) return;
+      if (pkgRelaunchTimer) clearTimeout(pkgRelaunchTimer);
+      // Wait 1.2s so rpm/dpkg/Discover finishes replacing all files before relaunching!
+      pkgRelaunchTimer = setTimeout(() => {
+        pkgRelaunchTimer = null;
+        const st = getDiskPackageStatus();
+        if (st === 'upgraded' || st === 'removed') {
+          relaunchIntoUpdatedPackage();
+        }
+      }, 1200);
+    };
+
+    const dirs = Array.from(
+      new Set([path.dirname(initialAsarPath), path.dirname(process.execPath)]),
+    );
+    for (const dir of dirs) {
+      try {
+        if (!withNoAsar(() => fs.existsSync(dir))) continue;
+        const watcher = fs.watch(dir, { persistent: false }, () => scheduleCheck());
+        watcher.on('error', () => {});
+        pkgWatchers.push(watcher);
+      } catch {
+        // ignore watch errors
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+}
 
 // Shared state in main process (single source of truth for Notch + Settings window!)
 let settings: AuraSettings = { ...DEFAULT_SETTINGS };
@@ -796,6 +959,18 @@ function createNotchWindow() {
 }
 
 function openSettingsWindow(section = 'general') {
+  // Never load settings from a stale replaced app.asar (prevents raw JS rendering after rpm/deb upgrades!)
+  const pkgStatus = getDiskPackageStatus();
+  if (pkgStatus === 'upgraded') {
+    relaunchIntoUpdatedPackage(section);
+    return;
+  }
+  if (pkgStatus === 'removed') {
+    isQuitting = true;
+    app.quit();
+    return;
+  }
+
   if (settingsWindow && !settingsWindow.isDestroyed()) {
     settingsWindow.show();
     settingsWindow.focus();
@@ -831,10 +1006,44 @@ function openSettingsWindow(section = 'general') {
 
   settingsWindow.setMenu(null);
 
+  // Never show settingsWindow unless the React root actually mounted (zero chance of raw JS text flashing!)
   settingsWindow.once('ready-to-show', () => {
-    settingsWindow?.show();
-    settingsWindow?.focus();
-    settingsWindow?.webContents.send('event:settings-section', section);
+    if (!settingsWindow || settingsWindow.isDestroyed()) return;
+    if (getDiskPackageStatus() === 'upgraded') {
+      relaunchIntoUpdatedPackage(section);
+      return;
+    }
+    void settingsWindow.webContents
+      .executeJavaScript('Boolean(document.getElementById("root"))')
+      .then((hasRoot) => {
+        if (!settingsWindow || settingsWindow.isDestroyed()) return;
+        if (!hasRoot) {
+          if (getDiskPackageStatus() === 'upgraded') {
+            relaunchIntoUpdatedPackage(section);
+          } else {
+            settingsWindow.close();
+          }
+          return;
+        }
+        settingsWindow.show();
+        settingsWindow.focus();
+        settingsWindow.webContents.send('event:settings-section', section);
+      })
+      .catch(() => {
+        if (settingsWindow && !settingsWindow.isDestroyed()) {
+          settingsWindow.close();
+        }
+      });
+  });
+
+  settingsWindow.webContents.on('did-fail-load', () => {
+    if (getDiskPackageStatus() === 'upgraded') {
+      relaunchIntoUpdatedPackage(section);
+      return;
+    }
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.close();
+    }
   });
 
   if (isDev && process.env.VITE_DEV_SERVER_URL) {
@@ -1328,12 +1537,20 @@ app.whenReady().then(async () => {
     },
   });
 
+  initLinuxPackageUpgradeGuard();
   registerIpc();
   bridge = new SystemBridge(resolveHelpersDir());
   createNotchWindow();
   createTray();
   startCursorHoverLoop();
   updater.startAutoSchedule();
+
+  // If relaunched straight after a live rpm/deb upgrade when the user clicked Settings, reopen Settings cleanly!
+  const openSettingsArg = process.argv.find((a) => a.startsWith('--open-settings='));
+  if (openSettingsArg) {
+    const targetSec = openSettingsArg.slice('--open-settings='.length) || 'general';
+    setTimeout(() => openSettingsWindow(targetSec), 320);
+  }
 
   const emitBatteryEvent = (ev: import('../src/shared/types').BatteryEvent) => {
     triggerTransientHud(3000);
@@ -1395,6 +1612,7 @@ app.on('before-quit', () => {
 });
 
 app.on('will-quit', () => {
+  closePkgWatchers();
   if (cursorTimer) clearTimeout(cursorTimer);
   if (shrinkTimer) clearTimeout(shrinkTimer);
   if (hudTimer) clearTimeout(hudTimer);

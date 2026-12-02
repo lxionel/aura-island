@@ -455,16 +455,14 @@ export class AppUpdater {
         return true;
       }
 
-      // Linux .rpm / .deb -> open directly in Discover / GNOME Software and quit cleanly
-      // so the package manager replaces app.asar without leaving a stale deleted process!
+      // Linux .rpm / .deb -> open directly in Discover / GNOME Software.
+      // Main's kernel inotify package guard automatically detects the replaced app.asar
+      // once Discover finishes installing and seamlessly relaunches Aura Island into the new version!
       const errMsg = await shell.openPath(file);
       if (errMsg) {
         shell.showItemInFolder(file);
-        this.emit({ phase: 'downloaded' });
-        return true;
       }
-      this.onBeforeQuitForInstall();
-      setTimeout(() => app.quit(), 750);
+      this.emit({ phase: 'downloaded' });
       return true;
     } catch (err) {
       this.emit({

@@ -323,3 +323,87 @@ input[type='range'].hw-slider:hover::-webkit-slider-thumb {
 .no-drag {
   -webkit-app-region: no-drag;
 }
+
+/* Notch-Share NameDrop Portal animations (pure GPU transform/opacity; auto-paused when closed!) */
+@keyframes ns-beam-flow {
+  0% {
+    opacity: 0.12;
+    transform: translate3d(-4px, 0, 0) scale(0.92);
+  }
+  45% {
+    opacity: 0.92;
+    transform: translate3d(1px, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0.12;
+    transform: translate3d(6px, 0, 0) scale(1.06);
+  }
+}
+.ns-beam-1 {
+  animation: ns-beam-flow 1.8s ease-in-out infinite;
+}
+.ns-beam-2 {
+  animation: ns-beam-flow 1.8s ease-in-out 0.36s infinite;
+}
+.ns-beam-3 {
+  animation: ns-beam-flow 1.8s ease-in-out 0.72s infinite;
+}
+
+@keyframes ns-halo-pulse {
+  0% {
+    opacity: 0;
+    transform: scale(0.88);
+  }
+  38% {
+    opacity: 0.52;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.2);
+  }
+}
+.ns-halo-1 {
+  animation: ns-halo-pulse 2.4s ease-out infinite;
+}
+.ns-halo-2 {
+  animation: ns-halo-pulse 2.4s ease-out 1.2s infinite;
+}
+
+@keyframes ns-doc-float {
+  0%, 100% {
+    transform: rotate(-6deg) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: rotate(-4.5deg) translate3d(0, -2.5px, 0);
+  }
+}
+.ns-doc-float {
+  animation: ns-doc-float 4.2s ease-in-out infinite;
+}
+
+@keyframes ns-check-pop {
+  0% {
+    transform: scale(0.55);
+    opacity: 0;
+  }
+  68% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+.ns-check-pop {
+  animation: ns-check-pop 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.nusa-notch.is-closed .ns-beam-1,
+.nusa-notch.is-closed .ns-beam-2,
+.nusa-notch.is-closed .ns-beam-3,
+.nusa-notch.is-closed .ns-halo-1,
+.nusa-notch.is-closed .ns-halo-2,
+.nusa-notch.is-closed .ns-doc-float {
+  animation: none !important;
+}

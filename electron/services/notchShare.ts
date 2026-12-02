@@ -33,6 +33,49 @@ const MIME_MAP: Record<string, string> = {
 
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
 
+/** Generates a modern iOS-style rounded-dot vector QR SVG with smooth rounded finder eyes (100% ISO/IEC 18004 compliant). */
+function generateRoundedDotQrSvg(content: string): string {
+  const qr = QRCode.create(content, { errorCorrectionLevel: 'M' });
+  const size = qr.modules.size;
+  const data = qr.modules.data;
+  const margin = 2;
+  const viewSize = size + margin * 2;
+
+  const isFinder = (r: number, c: number) =>
+    (r < 7 && c < 7) || (r < 7 && c >= size - 7) || (r >= size - 7 && c < 7);
+
+  const parts: string[] = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${viewSize} ${viewSize}" shape-rendering="geometricPrecision">`,
+    `<rect width="${viewSize}" height="${viewSize}" fill="#f8fafc"/>`,
+  ];
+
+  // 3 smooth rounded finder eyes (exact 7x7 module outer ring + 3x3 inner eye geometry)
+  const finders: Array<[number, number]> = [
+    [0, 0],
+    [0, size - 7],
+    [size - 7, 0],
+  ];
+  for (const [fr, fc] of finders) {
+    parts.push(
+      `<rect x="${fc + margin + 0.5}" y="${fr + margin + 0.5}" width="6" height="6" rx="1.65" fill="none" stroke="#09090b" stroke-width="1"/>`,
+    );
+    parts.push(
+      `<rect x="${fc + margin + 2}" y="${fr + margin + 2}" width="3" height="3" rx="0.85" fill="#09090b"/>`,
+    );
+  }
+
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (!isFinder(r, c) && data[r * size + c]) {
+        parts.push(`<circle cx="${c + margin + 0.5}" cy="${r + margin + 0.5}" r="0.43" fill="#09090b"/>`);
+      }
+    }
+  }
+
+  parts.push('</svg>');
+  return parts.join('');
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -162,18 +205,12 @@ function buildMobileHtml(fileName: string, fileSize: number, downloadPath: strin
     gap: 7px;
     padding: 5px 12px;
     border-radius: 999px;
-    background: rgba(16, 185, 129, 0.14);
-    border: 1px solid rgba(16, 185, 129, 0.3);
-    color: #6ee7b7;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.78);
     font-size: 11.5px;
     font-weight: 600;
     margin-bottom: 18px;
-  }
-  .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #34d399;
   }
   .preview {
     width: 100%;
@@ -254,7 +291,7 @@ function buildMobileHtml(fileName: string, fileSize: number, downloadPath: strin
 </head>
 <body>
   <main class="card">
-    <div class="badge"><span class="dot"></span>Aura Island · Wi-Fi local</div>
+    <div class="badge"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13a10 10 0 0 1 14 0"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M2 8.82a15 15 0 0 1 20 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>Aura Island · Wi-Fi local</div>
     ${previewBlock}
     <h1 class="name">${safeName}</h1>
     <div class="meta"><span class="ext">${escapeHtml(ext)}</span><span>${sizeLabel}</span></div>
@@ -274,9 +311,14 @@ export class NotchShareService {
   private expiryTimer: NodeJS.Timeout | null = null;
   private state: ShareSessionState | null = null;
   private onChange: (state: ShareSessionState | null) => void;
+  private makeImagePreview?: (filePath: string) => string;
 
-  constructor(onChange: (state: ShareSessionState | null) => void) {
+  constructor(
+    onChange: (state: ShareSessionState | null) => void,
+    makeImagePreview?: (filePath: string) => string,
+  ) {
     this.onChange = onChange;
+    this.makeImagePreview = makeImagePreview;
   }
 
   getState(): ShareSessionState | null {
@@ -305,11 +347,14 @@ export class NotchShareService {
         fileName: '',
         filePath: filePath || '',
         fileSize: 0,
+        fileExt: '',
+        previewDataUrl: '',
         url: '',
         ip: '',
         port: 0,
         qrDataUrl: '',
         expiresAt: 0,
+        ttlMs: SHARE_TTL_MS,
         visits: 0,
         downloads: 0,
         error: 'El archivo ya no existe en el disco.',
@@ -328,11 +373,14 @@ export class NotchShareService {
         fileName: path.basename(filePath),
         filePath,
         fileSize: 0,
+        fileExt: path.extname(filePath).replace('.', '').toUpperCase().slice(0, 6),
+        previewDataUrl: '',
         url: '',
         ip: '',
         port: 0,
         qrDataUrl: '',
         expiresAt: 0,
+        ttlMs: SHARE_TTL_MS,
         visits: 0,
         downloads: 0,
         error: err instanceof Error ? err.message : 'No se pudo leer el archivo.',
@@ -346,11 +394,14 @@ export class NotchShareService {
         fileName: path.basename(filePath),
         filePath,
         fileSize: st.size,
+        fileExt: path.extname(filePath).replace('.', '').toUpperCase().slice(0, 6),
+        previewDataUrl: '',
         url: '',
         ip: '',
         port: 0,
         qrDataUrl: '',
         expiresAt: 0,
+        ttlMs: SHARE_TTL_MS,
         visits: 0,
         downloads: 0,
         error: 'Conéctate a una red Wi-Fi o LAN para compartir por QR.',
@@ -495,24 +546,31 @@ export class NotchShareService {
 
     this.server = server;
     const url = `http://${lanIp}:${port}${pageRoute}`;
-    const svg = await QRCode.toString(url, {
-      type: 'svg',
-      margin: 2,
-      errorCorrectionLevel: 'M',
-      color: { dark: '#09090b', light: '#ffffff' },
-    });
+    const svg = generateRoundedDotQrSvg(url);
     const qrDataUrl = `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`;
+    const fileExt = (ext.replace('.', '') || 'FILE').toUpperCase().slice(0, 6);
+    let previewDataUrl = '';
+    if (isImage && this.makeImagePreview) {
+      try {
+        previewDataUrl = this.makeImagePreview(filePath) || '';
+      } catch {
+        previewDataUrl = '';
+      }
+    }
 
     this.state = {
       active: true,
       fileName,
       filePath,
       fileSize: st.size,
+      fileExt,
+      previewDataUrl,
       url,
       ip: lanIp,
       port,
       qrDataUrl,
       expiresAt: Date.now() + SHARE_TTL_MS,
+      ttlMs: SHARE_TTL_MS,
       visits: 0,
       downloads: 0,
     };

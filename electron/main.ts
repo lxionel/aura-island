@@ -1499,11 +1499,14 @@ function registerIpc() {
         fileName: '',
         filePath: filePath || '',
         fileSize: 0,
+        fileExt: '',
+        previewDataUrl: '',
         url: '',
         ip: '',
         port: 0,
         qrDataUrl: '',
         expiresAt: 0,
+        ttlMs: 300_000,
         visits: 0,
         downloads: 0,
         error: 'Servicio Notch-Share no inicializado',
@@ -1611,9 +1614,23 @@ app.whenReady().then(async () => {
   });
 
   initLinuxPackageUpgradeGuard();
-  notchShare = new NotchShareService((state) => {
-    broadcast('event:qr-share', state);
-  });
+  notchShare = new NotchShareService(
+    (state) => {
+      broadcast('event:qr-share', state);
+    },
+    (imgPath) => {
+      try {
+        const img = nativeImage.createFromPath(imgPath);
+        if (img.isEmpty()) return '';
+        const sz = img.getSize();
+        const resized = sz.width > 320 ? img.resize({ width: 320 }) : img;
+        const jpg = resized.toJPEG(82);
+        return jpg.byteLength > 0 ? `data:image/jpeg;base64,${jpg.toString('base64')}` : '';
+      } catch {
+        return '';
+      }
+    },
+  );
   registerIpc();
   bridge = new SystemBridge(resolveHelpersDir());
   createNotchWindow();

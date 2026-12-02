@@ -849,19 +849,21 @@ export const App: React.FC = () => {
   // so shrinking the notch NEVER squishes or re-wraps text mid-animation!
   const expandedW = isSplitLyricsActive
     ? 556
-    : page === 'system' || page === 'control'
-      ? 444
-      : page === 'calendar' || isQrShareActive
-        ? 436
-        : page === 'notifications' || page === 'todo'
-          ? 424
-          : 408;
+    : isQrShareActive
+      ? 448
+      : page === 'system' || page === 'control'
+        ? 444
+        : page === 'calendar'
+          ? 436
+          : page === 'notifications' || page === 'todo'
+            ? 424
+            : 408;
   const expandedH = isSplitLyricsActive
     ? 162
     : page === 'calendar'
       ? 226
       : isQrShareActive
-        ? 216
+        ? 214
         : page === 'system' || page === 'control'
           ? 200
           : page === 'notifications' || page === 'todo'
@@ -1960,10 +1962,21 @@ export const App: React.FC = () => {
                 <NotificationRingBadge unreadCount={unreadCount} size={18} />
                 <div className="flex items-baseline gap-1">
                   {shareState?.active && (
-                    <span
-                      className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse self-center mr-0.5"
-                      title="Notch-Share QR activo"
-                    />
+                    <svg
+                      width="11"
+                      height="11"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.3"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="text-white/75 self-center mr-0.5"
+                    >
+                      <path d="M5 12.55a11 11 0 0 1 14.08 0" />
+                      <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
+                      <circle cx="12" cy="19.5" r="0.8" fill="currentColor" />
+                    </svg>
                   )}
                   <span className="text-[13.5px] font-bold text-white tracking-tight tabular-nums">
                     {time12.clock}

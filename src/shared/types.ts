@@ -148,11 +148,14 @@ export interface ShareSessionState {
   fileName: string;
   filePath: string;
   fileSize: number;
+  fileExt: string;
+  previewDataUrl: string;
   url: string;
   ip: string;
   port: number;
   qrDataUrl: string;
   expiresAt: number;
+  ttlMs: number;
   visits: number;
   downloads: number;
   error?: string;

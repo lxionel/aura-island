@@ -486,6 +486,7 @@ namespace AuraWinMedia
         private static async Task FetchAndEmitArtAsync(string trackKey, IRandomAccessStreamReference thumbRef)
         {
             string dataUrl = "";
+            bool stillCurrent = false;
             try
             {
                 using (var stream = await thumbRef.OpenReadAsync().AsTask())
@@ -509,7 +510,6 @@ namespace AuraWinMedia
             catch { }
             finally
             {
-                bool stillCurrent = false;
                 lock (StateLock)
                 {
                     ArtInFlight.Remove(trackKey);
@@ -528,10 +528,10 @@ namespace AuraWinMedia
                         stillCurrent = (_lastTrackKey == trackKey);
                     }
                 }
-                if (stillCurrent)
-                {
-                    await EmitLatestAsync(true);
-                }
+            }
+            if (stillCurrent)
+            {
+                await EmitLatestAsync(true);
             }
         }
 

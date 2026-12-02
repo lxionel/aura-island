@@ -4,3 +4,5 @@ dist-electron/
 release/
 *.log
 .DS_Store
+electron/helpers/aura-win-media.exe
+__pycache__/

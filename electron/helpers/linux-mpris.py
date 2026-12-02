@@ -200,6 +200,7 @@ def run_event_daemon():
     bus = dbus.SessionBus()
     pending = {"src": None}
     last_key = {"v": ""}
+    last_track = {"sig": "", "pos": 0.0}
 
     def push_state():
         pending["src"] = None
@@ -207,9 +208,18 @@ def run_event_daemon():
             res = handle_command(bus, "state")
         except Exception:
             res = {**EMPTY_STATE, "updatedAt": int(time.time() * 1000)}
+        sig = f"{res.get('title', '')}|{res.get('artist', '')}"
+        pos = float(res.get("positionSec", 0.0))
+        # Guard against players briefly reporting the PREVIOUS song's position right after track switch
+        if sig and last_track["sig"] and sig != last_track["sig"]:
+            if last_track["pos"] > 5.0 and abs(pos - last_track["pos"]) < 2.5:
+                pos = 0.0
+                res["positionSec"] = 0.0
+        last_track["sig"] = sig
+        last_track["pos"] = pos
         key = "|".join(
             str(res.get(k, "")) for k in ("active", "status", "title", "artist", "artUrl")
-        ) + "|" + str(int(float(res.get("positionSec", 0)) // 2))
+        ) + "|" + str(int(pos // 2))
         if key != last_key["v"]:
             last_key["v"] = key
             emit_line("EVT " + json.dumps(res, ensure_ascii=False))

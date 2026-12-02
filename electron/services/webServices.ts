@@ -235,9 +235,11 @@ async function resolveLyricsUncached(
   // If /api/get misses (404), /api/search is already ~70% done -> saves ~600-900ms!
   if (primaryArtist) {
     const abortStage2 = new AbortController();
+    // Omit strict duration on /api/get so stale/off-by-2s player duration never causes a 404!
     const p1 = new URLSearchParams({ track_name: title, artist_name: primaryArtist });
-    if (album) p1.set('album_name', album);
-    if (durationSec > 10) p1.set('duration', String(Math.round(durationSec)));
+    if (album && album.toLowerCase() !== title.toLowerCase()) {
+      p1.set('album_name', album);
+    }
 
     const p2 = new URLSearchParams({ track_name: title, artist_name: primaryArtist });
 

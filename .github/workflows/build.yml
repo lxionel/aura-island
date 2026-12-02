@@ -39,6 +39,31 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      - name: Compile native Windows WinRT media helper
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $csc = "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $winmd = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\UnionMetadata\*\Windows.winmd" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $winmd) { $winmd = "C:\Program Files (x86)\Windows Kits\10\UnionMetadata\Windows.winmd" }
+          $facades = "C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8\Facades"
+          if (-not (Test-Path $facades)) { $facades = "$env:windir\Microsoft.NET\Framework64\v4.0.30319" }
+          $rtDll = Get-ChildItem "$env:windir\Microsoft.NET\assembly\GAC_MSIL\System.Runtime.WindowsRuntime\*\System.Runtime.WindowsRuntime.dll" | Select-Object -First 1 -ExpandProperty FullName
+          $interopDll = Join-Path $facades "System.Runtime.InteropServices.WindowsRuntime.dll"
+          if (-not (Test-Path $interopDll)) {
+            $interopDll = Get-ChildItem "$env:windir\Microsoft.NET\assembly\GAC_MSIL\System.Runtime.InteropServices.WindowsRuntime\*\System.Runtime.InteropServices.WindowsRuntime.dll" | Select-Object -First 1 -ExpandProperty FullName
+          }
+          $refs = @("/r:$winmd", "/r:$rtDll", "/r:$interopDll", "/r:System.Drawing.dll")
+          foreach ($f in @("System.Runtime.dll","System.Collections.dll","System.IO.dll","System.Threading.dll","System.Threading.Tasks.dll","System.ObjectModel.dll")) {
+            $fp = Join-Path $facades $f
+            if (Test-Path $fp) { $refs += "/r:$fp" }
+          }
+          Write-Host "Compiling aura-win-media.exe using $winmd"
+          & $csc /nologo /optimize+ /target:exe /platform:x64 /out:electron\helpers\aura-win-media.exe $refs electron\helpers\win-media-native\Program.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item electron\helpers\aura-win-media.exe | Format-Table Name, Length
+
       - name: Build & Package
         run: ${{ matrix.cmd }}
 

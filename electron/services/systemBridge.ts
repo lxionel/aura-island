@@ -152,16 +152,33 @@ export class SystemBridge {
       });
     } else if (needsFallbackArt) {
       const seq = ++this.artFetchSeq;
-      void this.fetchFallbackAlbumArt(m.title, m.artist).then((foundArt) => {
-        if (this.stopped || seq !== this.artFetchSeq || !foundArt) return;
-        if (!this.lastLiveMedia) return;
-        const curSig = `${this.lastLiveMedia.title}|${this.lastLiveMedia.artist}`.toLowerCase();
-        if (curSig !== trackSig || this.lastLiveMedia.artUrl) return;
-        const updated: MediaInfo = { ...this.lastLiveMedia, artUrl: foundArt };
-        this.lastLiveMedia = updated;
-        this.lastMediaKey = `${updated.active}|${updated.status}|${updated.title}|${updated.artist}|${Math.floor(updated.positionSec)}|${updated.artUrl.length}`;
-        this.onMediaCb?.(updated);
-      });
+      // On Windows native daemon, wait 450ms so native SMTC thumbnail arrives first before hitting iTunes fallback
+      const delayMs = process.platform === 'win32' && this.winMediaReady ? 450 : 0;
+      const runFallback = () => {
+        if (this.stopped || seq !== this.artFetchSeq) return;
+        if (
+          this.lastLiveMedia &&
+          `${this.lastLiveMedia.title}|${this.lastLiveMedia.artist}`.toLowerCase() === trackSig &&
+          this.lastLiveMedia.artUrl
+        ) {
+          return;
+        }
+        void this.fetchFallbackAlbumArt(m.title, m.artist).then((foundArt) => {
+          if (this.stopped || seq !== this.artFetchSeq || !foundArt) return;
+          if (!this.lastLiveMedia) return;
+          const curSig = `${this.lastLiveMedia.title}|${this.lastLiveMedia.artist}`.toLowerCase();
+          if (curSig !== trackSig || this.lastLiveMedia.artUrl) return;
+          const updated: MediaInfo = { ...this.lastLiveMedia, artUrl: foundArt };
+          this.lastLiveMedia = updated;
+          this.lastMediaKey = `${updated.active}|${updated.status}|${updated.title}|${updated.artist}|${Math.floor(updated.positionSec)}|${updated.artUrl.length}`;
+          this.onMediaCb?.(updated);
+        });
+      };
+      if (delayMs > 0) setTimeout(runFallback, delayMs);
+      else runFallback();
+    } else if (m.artUrl) {
+      // Cancel any pending fallback fetch from earlier empty-art emit of this track
+      ++this.artFetchSeq;
     }
   }
 
@@ -228,16 +245,27 @@ export class SystemBridge {
   private startWinMediaDaemon() {
     if (process.platform !== 'win32' || this.stopped) return;
     try {
-      const script = path.join(this.helpersDir, 'win-media-daemon.ps1');
-      if (!fs.existsSync(script)) return;
-      const proc = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script],
-        {
+      const nativeExe = path.join(this.helpersDir, 'aura-win-media.exe');
+      const psScript = path.join(this.helpersDir, 'win-media-daemon.ps1');
+      let proc: ChildProcess;
+      if (fs.existsSync(nativeExe)) {
+        // Preferred: compiled C# WinRT event daemon (<5ms OS callbacks, 0 PowerShell!)
+        proc = spawn(nativeExe, [], {
           stdio: ['pipe', 'pipe', 'ignore'],
           windowsHide: true,
-        },
-      );
+        });
+      } else if (fs.existsSync(psScript)) {
+        proc = spawn(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psScript],
+          {
+            stdio: ['pipe', 'pipe', 'ignore'],
+            windowsHide: true,
+          },
+        );
+      } else {
+        return;
+      }
       this.winMediaProc = proc;
       let buf = '';
       proc.stdout?.on('data', (chunk: Buffer) => {

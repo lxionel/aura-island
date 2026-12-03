@@ -849,7 +849,7 @@ export const App: React.FC = () => {
   // Keep expanded content pinned to its own layout width/height during close fade-out
   // so shrinking the notch NEVER squishes or re-wraps text mid-animation!
   const expandedW = isSplitLyricsActive
-    ? 556
+    ? 468
     : isQrShareActive
       ? 448
       : page === 'system' || page === 'control' || page === 'notifications'
@@ -862,7 +862,7 @@ export const App: React.FC = () => {
               ? 424
               : 408;
   const expandedH = isSplitLyricsActive
-    ? 166
+    ? 176
     : page === 'calendar'
       ? 226
       : isQrShareActive
@@ -1217,20 +1217,20 @@ export const App: React.FC = () => {
       const sway = Math.sin(phase);
       const sway2 = Math.cos(phase * 0.78 + 1.1);
 
-      const lx = sway * (18 + smoothBeat * 26);
-      const ly = -smoothBeat * 4;
-      const lScaleX = 0.92 + smoothLvl * 0.22 + smoothBeat * 0.22;
-      const lScaleY = 0.84 + smoothBeat * 0.42;
-      const lOp = Math.min(0.78, 0.24 + smoothLvl * 0.22 + smoothBeat * 0.36);
+      const lx = sway * (14 + smoothBeat * 18);
+      const ly = -smoothBeat * 3;
+      const lScaleX = 1.02 + smoothLvl * 0.16 + smoothBeat * 0.16;
+      const lScaleY = 0.86 + smoothBeat * 0.34;
+      const lOp = Math.min(0.76, 0.24 + smoothLvl * 0.22 + smoothBeat * 0.34);
 
-      const rx = -sway2 * (18 + smoothBeat * 24);
-      const ry = -smoothBeat * 3.5;
-      const rScaleX = 0.9 + smoothLvl * 0.2 + smoothBeat * 0.24;
-      const rScaleY = 0.82 + smoothBeat * 0.38;
-      const rOp = Math.min(0.72, 0.2 + smoothLvl * 0.2 + smoothBeat * 0.34);
+      const rx = -sway2 * (14 + smoothBeat * 16);
+      const ry = -smoothBeat * 3;
+      const rScaleX = 1.02 + smoothLvl * 0.14 + smoothBeat * 0.18;
+      const rScaleY = 0.84 + smoothBeat * 0.32;
+      const rOp = Math.min(0.7, 0.2 + smoothLvl * 0.2 + smoothBeat * 0.32);
 
-      const rimScaleY = 0.46 + smoothLvl * 0.34 + smoothBeat * 0.56;
-      const rimOp = Math.min(0.68, 0.16 + smoothLvl * 0.2 + smoothBeat * 0.38);
+      const rimScaleY = Math.min(1.18, 0.52 + smoothLvl * 0.28 + smoothBeat * 0.42);
+      const rimOp = Math.min(0.66, 0.18 + smoothLvl * 0.2 + smoothBeat * 0.36);
 
       if (orbL) {
         orbL.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0) scale(${lScaleX.toFixed(3)}, ${lScaleY.toFixed(3)})`;
@@ -1418,7 +1418,7 @@ export const App: React.FC = () => {
           ref={clipElRef}
           className="relative w-full h-full overflow-clip flex flex-col"
         >
-          {/* Refined OLED Audio-Reactive Ambient Aura (deep obsidian #000 + velvety beat-synced glow) */}
+          {/* Seam-free 32-bit OLED Audio-Reactive Ambient Aura (zero horizontal cut or scanline banding!) */}
           <div
             ref={glowLayerRef}
             className="pointer-events-none absolute inset-0 overflow-hidden"
@@ -1426,39 +1426,41 @@ export const App: React.FC = () => {
             <div
               className="absolute inset-0"
               style={{
-                background: `linear-gradient(to top, rgba(${r}, ${g}, ${b}, 0.26) 0%, rgba(${r2}, ${g2}, ${b2}, 0.09) 38%, rgba(0, 0, 0, 0) 72%)`,
+                background: `linear-gradient(to top, rgba(${r}, ${g}, ${b}, 0.24) 0%, rgba(${r2}, ${g2}, ${b2}, 0.08) 34%, rgba(0, 0, 0, 0) 72%)`,
               }}
             />
             <div
               ref={orbLeftRef}
-              className={`absolute bottom-[-24%] left-[4%] w-[60%] h-[96%] rounded-full ${beatActive ? 'will-change-transform' : ''}`}
+              className={`absolute inset-0 ${beatActive ? 'will-change-transform' : ''}`}
               style={{
-                background: `radial-gradient(ellipse at 50% 80%, rgba(${r}, ${g}, ${b}, 0.64) 0%, rgba(${r}, ${g}, ${b}, 0.22) 44%, rgba(0, 0, 0, 0) 74%)`,
-                opacity: 0.28,
+                background: `radial-gradient(ellipse 68% 74% at 24% 112%, rgba(${r}, ${g}, ${b}, 0.54) 0%, rgba(${r}, ${g}, ${b}, 0.18) 42%, rgba(0, 0, 0, 0) 74%)`,
+                transformOrigin: 'bottom center',
+                opacity: 0.3,
               }}
             />
             <div
               ref={orbRightRef}
-              className={`absolute bottom-[-24%] right-[4%] w-[58%] h-[94%] rounded-full ${beatActive ? 'will-change-transform' : ''}`}
+              className={`absolute inset-0 ${beatActive ? 'will-change-transform' : ''}`}
               style={{
-                background: `radial-gradient(ellipse at 50% 80%, rgba(${r2}, ${g2}, ${b2}, 0.58) 0%, rgba(${r2}, ${g2}, ${b2}, 0.18) 44%, rgba(0, 0, 0, 0) 74%)`,
-                opacity: 0.24,
+                background: `radial-gradient(ellipse 68% 74% at 78% 112%, rgba(${r2}, ${g2}, ${b2}, 0.46) 0%, rgba(${r2}, ${g2}, ${b2}, 0.14) 44%, rgba(0, 0, 0, 0) 76%)`,
+                transformOrigin: 'bottom center',
+                opacity: 0.26,
               }}
             />
             <div
               ref={beatRimRef}
-              className={`absolute inset-x-0 bottom-0 h-[44%] ${beatActive ? 'will-change-transform' : ''}`}
+              className={`absolute inset-0 ${beatActive ? 'will-change-transform' : ''}`}
               style={{
-                background: `linear-gradient(to top, rgba(${lr}, ${lg}, ${lb}, 0.48) 0%, rgba(${r}, ${g}, ${b}, 0.14) 45%, rgba(0, 0, 0, 0) 100%)`,
+                background: `linear-gradient(to top, rgba(${lr}, ${lg}, ${lb}, 0.36) 0%, rgba(${r}, ${g}, ${b}, 0.11) 28%, rgba(${r}, ${g}, ${b}, 0.03) 54%, rgba(0, 0, 0, 0) 78%)`,
                 transformOrigin: 'bottom center',
-                opacity: 0.18,
+                opacity: 0.2,
               }}
             />
             {/* Delicate dark-glass bottom refraction hairline */}
             <div
-              className="absolute inset-x-4 bottom-0 h-[1px] rounded-full"
+              className="absolute inset-x-8 bottom-0 h-[1px] rounded-full"
               style={{
-                background: `linear-gradient(90deg, rgba(${r}, ${g}, ${b}, 0), rgba(${lr}, ${lg}, ${lb}, 0.44), rgba(${r2}, ${g2}, ${b2}, 0.36), rgba(${r}, ${g}, ${b}, 0))`,
+                background: `linear-gradient(90deg, rgba(${r}, ${g}, ${b}, 0), rgba(${lr}, ${lg}, ${lb}, 0.42), rgba(${r2}, ${g2}, ${b2}, 0.34), rgba(${r}, ${g}, ${b}, 0))`,
               }}
             />
           </div>

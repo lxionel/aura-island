@@ -65,9 +65,8 @@ if (process.platform === 'linux') {
 // Allow notification chime Web Audio playback even before first click in notchWindow
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
-// Low-RAM Chromium/V8 tuning (preserves 60fps GPU springs, transparency, and zero-jitter overlays)
+// Low-RAM Chromium/V8 tuning (preserves true 32-bit RGBA_8888 smooth gradients, 60fps springs, and zero banding!)
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=96 --optimize-for-size');
-app.commandLine.appendSwitch('enable-low-end-device-mode');
 app.commandLine.appendSwitch('num-raster-threads', '1');
 app.commandLine.appendSwitch('renderer-process-limit', '2');
 app.commandLine.appendSwitch('disable-http-cache');

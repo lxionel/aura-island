@@ -66,13 +66,13 @@ const LyricsBubbleIcon: React.FC<{ active: boolean }> = ({ active }) =>
 const VinylArtwork: React.FC<{
   artUrl: string;
   playing: boolean;
-  compact?: boolean;
-}> = ({ artUrl, playing, compact = false }) => {
-  const wrapW = compact ? 74 : 94;
-  const wrapH = compact ? 58 : 78;
-  const coverSz = compact ? 54 : 74;
-  const discSz = compact ? 50 : 68;
-  const labelSz = compact ? 17 : 22;
+  size?: 'compact' | 'stage' | 'default';
+}> = ({ artUrl, playing, size = 'default' }) => {
+  const wrapW = size === 'compact' ? 74 : size === 'stage' ? 90 : 94;
+  const wrapH = size === 'compact' ? 58 : size === 'stage' ? 68 : 78;
+  const coverSz = size === 'compact' ? 54 : size === 'stage' ? 68 : 74;
+  const discSz = size === 'compact' ? 50 : size === 'stage' ? 62 : 68;
+  const labelSz = size === 'compact' ? 17 : size === 'stage' ? 20 : 22;
 
   return (
     <div
@@ -121,7 +121,7 @@ const VinylArtwork: React.FC<{
           <img src={artUrl} alt="" className="w-full h-full object-cover" />
         ) : (
           <div className="w-full h-full flex items-center justify-center text-white/35">
-            <Disc3 className={compact ? 'w-5 h-5' : 'w-6 h-6'} />
+            <Disc3 className={size === 'compact' ? 'w-5 h-5' : 'w-6 h-6'} />
           </div>
         )}
       </div>
@@ -352,7 +352,7 @@ export const MusicPage: React.FC<MusicPageProps> = ({
     );
   }
 
-  // SIDE-BY-SIDE SPLIT MUSIC (VINILO A) + SYNCHRONIZED LYRICS VIEW
+  // L3 · STAGE ASIMÉTRICO COMPACTO (468 x 176 px) — Uncluttered Vinilo A Showcase + Masked Karaoke + Single Bottom Control Rail
   if (splitLyrics) {
     const lines = lyrics?.lines || [];
     const hasLines = lines.length > 0;
@@ -371,68 +371,94 @@ export const MusicPage: React.FC<MusicPageProps> = ({
         : '';
 
     return (
-      <div className="nusa-fade flex items-center gap-4 h-full">
-        {/* Left Column: Vinilo A + Track + Hairline Scrubber + Transport */}
-        <div className="w-[248px] shrink-0 flex flex-col justify-between h-full py-0.5">
-          <div className="flex items-center gap-3">
-            <VinylArtwork artUrl={media.artUrl} playing={isPlaying} compact />
-            <div className="min-w-0 flex-1">
-              <div className="text-[13.5px] font-bold text-white truncate leading-tight">
+      <div className="nusa-fade flex items-center gap-5 h-full py-1 px-0.5">
+        {/* Left: Compact, Ordered Vinilo A Album Showcase (126 px) */}
+        <div className="w-[126px] shrink-0 h-full flex flex-col justify-between">
+          <VinylArtwork artUrl={media.artUrl} playing={isPlaying} size="stage" />
+
+          <div className="flex items-end justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[13.5px] font-bold tracking-tight text-white truncate leading-tight">
                 {media.title}
               </div>
-              <div className="text-[11px] text-white/50 truncate mt-0.5">
+              <div className="text-[10.5px] text-white/50 truncate mt-0.5 leading-tight">
                 {media.artist}
-                {media.album && media.album !== media.title ? ` · ${media.album}` : ''}
               </div>
+            </div>
+            <div className="shrink-0 mb-0.5">
+              <TinyWaveform playing={isPlaying} />
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Divider-free Apple Music Karaoke Stack + Single Unified Bottom Control Rail */}
+        <div className="flex-1 min-w-0 h-full flex flex-col justify-between">
+          <div
+            key={`${lyrics?.trackKey || 'none'}-${activeLyricIdx}`}
+            className="lyric-step lyrics-mask flex-1 min-h-0 flex flex-col justify-center gap-1 pr-0.5"
+          >
+            <div
+              onClick={() =>
+                activeLyricIdx > 0 &&
+                lines[activeLyricIdx - 1] &&
+                onControl('seek', lines[activeLyricIdx - 1].timeSec)
+              }
+              className="text-[11px] font-medium text-white/26 leading-snug line-clamp-1 cursor-pointer hover:text-white/55 transition"
+            >
+              {prevLine || '\u00A0'}
+            </div>
+            <div className="text-[15.5px] font-bold tracking-tight text-white leading-snug line-clamp-2">
+              {currLine}
+            </div>
+            <div
+              onClick={() =>
+                hasLines &&
+                activeLyricIdx + 1 < lines.length &&
+                onControl('seek', lines[activeLyricIdx + 1].timeSec)
+              }
+              className="text-[11.5px] font-medium text-white/46 leading-snug line-clamp-1 cursor-pointer hover:text-white/80 transition"
+            >
+              {nextLine || '\u00A0'}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 text-[10.5px] text-white/65 tabular-nums my-1">
-            <span>{formatDuration(pos)}</span>
+          {/* Single Unified Bottom Scrubber + Compact Transport Rail */}
+          <div className="flex items-center gap-2.5 pt-2 border-t border-white/[0.08] shrink-0">
+            <span className="text-[9.5px] text-white/45 tabular-nums shrink-0">
+              {formatDuration(pos)}
+            </span>
             <input
               type="range"
               min={0}
               max={Math.max(1, Math.round(dur))}
               value={Math.min(Math.round(pos), Math.max(1, Math.round(dur)))}
               onChange={(e) => onControl('seek', Number(e.target.value))}
-              className="nusa-scrubber flex-1"
+              className="nusa-scrubber flex-1 min-w-0"
               style={{
-                background: `linear-gradient(to right, #ffffff ${pct}%, rgba(255,255,255,0.2) ${pct}%)`,
+                background: `linear-gradient(to right, #ffffff ${pct}%, rgba(255,255,255,0.18) ${pct}%)`,
                 height: '3px',
                 borderRadius: '9999px',
               }}
             />
-            <span>-{formatDuration(remaining)}</span>
-          </div>
-
-          <div className="flex items-center justify-between px-1">
-            <button
-              type="button"
-              onClick={onToggleSplitLyrics}
-              title="Ocultar letras"
-              className="p-1 text-white cursor-pointer transition hover:scale-110"
-            >
-              <LyricsBubbleIcon active={true} />
-            </button>
-            <div className="flex items-center gap-3.5">
+            <div className="flex items-center gap-2 shrink-0 pl-0.5">
               <button
                 type="button"
                 onClick={() => onControl('previous')}
                 className="text-white/75 hover:text-white cursor-pointer transition active:scale-90"
                 aria-label="Anterior"
               >
-                <SkipBack className="w-4 h-4 fill-current" />
+                <SkipBack className="w-3.5 h-3.5 fill-current" />
               </button>
               <button
                 type="button"
                 onClick={() => onControl('play-pause')}
-                className="w-7 h-7 rounded-full bg-white text-black flex items-center justify-center cursor-pointer transition hover:opacity-90 active:scale-95"
+                className="w-6 h-6 rounded-full bg-white text-black flex items-center justify-center cursor-pointer transition hover:opacity-90 active:scale-95"
                 aria-label="Reproducir o pausar"
               >
                 {isPlaying ? (
-                  <Pause className="w-3.5 h-3.5 fill-current" />
+                  <Pause className="w-3 h-3 fill-current" />
                 ) : (
-                  <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                  <Play className="w-3 h-3 fill-current ml-0.5" />
                 )}
               </button>
               <button
@@ -441,43 +467,17 @@ export const MusicPage: React.FC<MusicPageProps> = ({
                 className="text-white/75 hover:text-white cursor-pointer transition active:scale-90"
                 aria-label="Siguiente"
               >
-                <SkipForward className="w-4 h-4 fill-current" />
+                <SkipForward className="w-3.5 h-3.5 fill-current" />
+              </button>
+              <button
+                type="button"
+                onClick={onToggleSplitLyrics}
+                title="Ocultar letras"
+                className="ml-0.5 text-white cursor-pointer transition hover:scale-110"
+              >
+                <LyricsBubbleIcon active={true} />
               </button>
             </div>
-            <div className="w-5" />
-          </div>
-        </div>
-
-        {/* Hairline Vertical Divider */}
-        <div className="w-[1px] h-[82%] bg-white/10 shrink-0" />
-
-        {/* Right Column: Smooth 3-Line Karaoke Lyrics */}
-        <div
-          key={`${lyrics?.trackKey || 'none'}-${activeLyricIdx}`}
-          className="lyric-step flex-1 min-w-0 flex flex-col justify-center gap-1.5 pr-1"
-        >
-          <div
-            onClick={() =>
-              activeLyricIdx > 0 &&
-              lines[activeLyricIdx - 1] &&
-              onControl('seek', lines[activeLyricIdx - 1].timeSec)
-            }
-            className="text-[12px] font-medium text-white/20 leading-snug line-clamp-1 cursor-pointer"
-          >
-            {prevLine || '\u00A0'}
-          </div>
-          <div className="text-[14.5px] font-bold text-white leading-snug line-clamp-2">
-            {currLine}
-          </div>
-          <div
-            onClick={() =>
-              hasLines &&
-              activeLyricIdx + 1 < lines.length &&
-              onControl('seek', lines[activeLyricIdx + 1].timeSec)
-            }
-            className="text-[12.5px] font-medium text-white/45 leading-snug line-clamp-1 cursor-pointer hover:text-white/80 transition"
-          >
-            {nextLine || '\u00A0'}
           </div>
         </div>
       </div>

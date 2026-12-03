@@ -450,3 +450,11 @@ input[type='range'].hw-slider:hover::-webkit-slider-thumb {
   pointer-events: none;
   transition: width 60ms linear;
 }
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

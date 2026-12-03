@@ -852,13 +852,13 @@ export const App: React.FC = () => {
     ? 556
     : isQrShareActive
       ? 448
-      : page === 'system' || page === 'control'
+      : page === 'system' || page === 'control' || page === 'notifications'
         ? 444
         : page === 'calendar'
           ? 436
           : page === 'music'
             ? 432
-            : page === 'notifications' || page === 'todo'
+            : page === 'todo'
               ? 424
               : 408;
   const expandedH = isSplitLyricsActive
@@ -869,13 +869,15 @@ export const App: React.FC = () => {
         ? 214
         : page === 'system'
           ? 200
-          : page === 'control'
-            ? 192
-            : page === 'music'
-              ? 184
-              : page === 'notifications' || page === 'todo'
-                ? 186
-                : 178;
+          : page === 'notifications'
+            ? 196
+            : page === 'control'
+              ? 192
+              : page === 'music'
+                ? 184
+                : page === 'todo'
+                  ? 186
+                  : 178;
 
   // Dynamic closed width for live lyrics bar (exact even integer for 0px symmetry!)
   const closedLyricsBaseW =
@@ -1789,28 +1791,25 @@ export const App: React.FC = () => {
 
               {hud.kind === 'notification' && hud.notif && (
                 <>
-                  <div className="w-8 h-8 rounded-full bg-white/[0.1] flex items-center justify-center shrink-0 text-white">
-                    <Bell key={hud.notif.id} className="w-4 h-4 anim-bell" />
-                  </div>
+                  <span
+                    key={hud.notif.id}
+                    className="px-2.5 py-1 rounded-full bg-white text-black text-[10px] font-bold shrink-0 max-w-[92px] truncate"
+                  >
+                    {hud.notif.appName || 'Sistema'}
+                  </span>
                   <div className="flex-1 min-w-0">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[9.5px] font-bold text-white/50 uppercase tracking-wider truncate">
-                        {hud.notif.appName}
-                      </span>
-                      <span className="text-[9px] text-white/40 shrink-0">ahora</span>
-                    </div>
                     <div className="text-[12px] font-semibold text-white truncate leading-tight">
                       {hud.notif.title}
                     </div>
                     {hud.notif.body && (
-                      <div className="text-[10.5px] text-white/55 truncate leading-tight">
+                      <div className="text-[10.5px] text-white/55 truncate leading-tight mt-0.5">
                         {hud.notif.body}
                       </div>
                     )}
                   </div>
                   <div
                     key={`drain-${hud.notif.id}`}
-                    className="anim-drain absolute bottom-0 left-4 right-4 h-[2px] rounded-full bg-white/70"
+                    className="anim-drain absolute bottom-0 left-5 right-5 h-[1.5px] rounded-full bg-white/55"
                   />
                 </>
               )}

@@ -1341,6 +1341,9 @@ function registerIpc() {
     if (!bridge) {
       return {
         cpuPct: 0,
+        cpuTempC: null,
+        cpuCores: os.cpus().length || 1,
+        uptimeSec: Math.max(0, Math.floor(os.uptime())),
         ramPct: 0,
         ramUsedGb: 0,
         ramTotalGb: 0,

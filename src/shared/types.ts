@@ -105,6 +105,9 @@ export interface BrightnessState {
 
 export interface SystemStats {
   cpuPct: number;
+  cpuTempC: number | null;
+  cpuCores: number;
+  uptimeSec: number;
   ramPct: number;
   ramUsedGb: number;
   ramTotalGb: number;

@@ -1,237 +1,184 @@
-import React from 'react';
-import { Mic, MicOff, Moon, Sun, Volume2, VolumeX } from 'lucide-react';
-import type { BrightnessState, SystemStats, VolumeState } from '../shared/types';
-import { NotchHeader } from './NotchAtoms';
+import React, { useMemo } from 'react';
+import { Mic, MicOff, Zap } from 'lucide-react';
+import type { SystemStats } from '../shared/types';
 
 interface SystemPageProps {
   stats: SystemStats;
-  volume: VolumeState;
-  brightness: BrightnessState;
-  dndEnabled: boolean;
-  unreadCount: number;
-  dateLabel: string;
-  timeLabel: string;
-  showDateAndTime: boolean;
-  playing: boolean;
-  onVolumeChange: (level: number) => void;
-  onToggleMute: () => void;
-  onBrightnessChange: (level: number) => void;
+  cpuHistory: number[];
   onToggleMic: () => void;
-  onToggleDnd: () => void;
 }
 
-const RadialGauge: React.FC<{
-  pct: number;
-  valueLabel: string;
-  code: string;
-  sub: string;
-  stroke: string;
-  size?: number;
-}> = ({ pct, valueLabel, code, sub, stroke, size = 58 }) => {
-  const clamped = Math.max(0, Math.min(100, pct));
-  const r = 23;
-  const circ = 2 * Math.PI * r;
-  const offset = circ * (1 - clamped / 100);
+function formatUptime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 60) return 'Recién iniciado';
+  const totalMin = Math.floor(sec / 60);
+  const days = Math.floor(totalMin / (60 * 24));
+  const hours = Math.floor((totalMin % (60 * 24)) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return `Activo ${days}d ${hours}h`;
+  if (hours > 0) return `Activo ${hours}h ${mins}m`;
+  return `Activo ${mins}m`;
+}
 
-  return (
-    <div className="flex flex-col items-center">
-      <div
-        className="relative flex items-center justify-center"
-        style={{ width: size, height: size }}
-      >
-        <svg width={size} height={size} viewBox="0 0 56 56" className="-rotate-90">
-          <circle
-            cx="28"
-            cy="28"
-            r={r}
-            fill="none"
-            stroke="rgba(255, 255, 255, 0.10)"
-            strokeWidth="4.2"
-          />
-          <circle
-            cx="28"
-            cy="28"
-            r={r}
-            fill="none"
-            stroke={stroke}
-            strokeWidth="4.2"
-            strokeLinecap="round"
-            strokeDasharray={circ}
-            strokeDashoffset={offset}
-            style={{ transition: 'stroke-dashoffset 450ms cubic-bezier(0.22, 1, 0.36, 1)' }}
-          />
-        </svg>
-        <div className="absolute flex flex-col items-center leading-none">
-          <span className="text-[12px] font-bold text-white tabular-nums">{valueLabel}</span>
-          <span className="text-[8px] font-semibold text-white/45 mt-0.5 uppercase tracking-wider">
-            {code}
-          </span>
-        </div>
-      </div>
-      <span className="text-[9.5px] text-white/45 tabular-nums mt-1 leading-none">{sub}</span>
-    </div>
-  );
-};
+function buildSmoothCurve(values: number[], width: number, height: number): {
+  line: string;
+  area: string;
+} {
+  const safe = values.length >= 2 ? values : [0, 0];
+  const step = width / (safe.length - 1);
+  const pts = safe.map((v, i) => {
+    const x = i * step;
+    const norm = Math.max(0.05, Math.min(0.94, v / 100));
+    const y = height - norm * (height - 6) - 2;
+    return [x, y] as const;
+  });
+
+  let line = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [x0, y0] = pts[i];
+    const [x1, y1] = pts[i + 1];
+    const mx = ((x0 + x1) / 2).toFixed(1);
+    line += ` C ${mx} ${y0.toFixed(1)}, ${mx} ${y1.toFixed(1)}, ${x1.toFixed(1)} ${y1.toFixed(1)}`;
+  }
+
+  return {
+    line,
+    area: `${line} L ${width} ${height} L 0 ${height} Z`,
+  };
+}
 
 export const SystemPage: React.FC<SystemPageProps> = ({
   stats,
-  volume,
-  brightness,
-  dndEnabled,
-  unreadCount,
-  dateLabel,
-  timeLabel,
-  showDateAndTime,
-  playing,
-  onVolumeChange,
-  onToggleMute,
-  onBrightnessChange,
+  cpuHistory,
   onToggleMic,
-  onToggleDnd,
 }) => {
+  const curve = useMemo(
+    () => buildSmoothCurve(cpuHistory.length >= 2 ? cpuHistory : Array(12).fill(stats.cpuPct), 186, 56),
+    [cpuHistory, stats.cpuPct],
+  );
+
   const batPct = stats.batteryPct;
-  const batStroke =
+  const batColor =
     batPct === null
       ? '#ffffff'
       : stats.batteryCharging
-        ? '#22c55e'
+        ? '#30d158'
         : batPct <= 15
-          ? '#f43f5e'
+          ? '#ff453a'
           : batPct <= 30
-            ? '#f59e0b'
-            : '#22c55e';
+            ? '#ff9f0a'
+            : '#30d158';
 
-  const batSub =
-    batPct === null ? 'Corriente' : stats.batteryCharging ? 'Cargando' : 'Batería';
-  const ramSub =
-    stats.ramTotalGb > 0 ? `${stats.ramUsedGb.toFixed(1)} GB` : 'Memoria';
-  const volVal = volume.muted ? 0 : volume.level;
+  const ramDetail =
+    stats.ramTotalGb > 0
+      ? `${stats.ramUsedGb.toFixed(1)} / ${Math.round(stats.ramTotalGb)} GB`
+      : `${stats.ramPct}%`;
+
+  const cpuMeta =
+    stats.cpuTempC !== null
+      ? `${stats.cpuTempC} °C`
+      : stats.cpuCores > 0
+        ? `${stats.cpuCores} núcleos`
+        : '';
 
   return (
     <div className="nusa-fade flex flex-col justify-between h-full">
-      <NotchHeader
-        left={<span className="text-[14px] font-bold text-white">Sistema</span>}
-        unreadCount={unreadCount}
-        dateLabel={dateLabel}
-        timeLabel={timeLabel}
-        showDateAndTime={showDateAndTime}
-        playing={playing}
-      />
+      {/* Clean Executive Header: Sistema + real uptime + quick Mic toggle */}
+      <div className="flex items-center justify-between text-[11px] shrink-0">
+        <span className="text-[13px] font-bold text-white">Sistema</span>
+        <span className="text-white/40 tabular-nums">{formatUptime(stats.uptimeSec)}</span>
+        <button
+          type="button"
+          disabled={!stats.micAvailable}
+          onClick={onToggleMic}
+          title={stats.micMuted ? 'Activar micrófono' : 'Silenciar micrófono'}
+          className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer transition active:scale-95 outline-none disabled:opacity-35 disabled:cursor-not-allowed ${
+            stats.micMuted
+              ? 'bg-[#ff453a] text-white hover:brightness-110'
+              : 'bg-[#1a1a1d] hover:bg-[#242429] text-white/80 hover:text-white'
+          }`}
+        >
+          {stats.micMuted ? (
+            <MicOff className="w-3 h-3 shrink-0" />
+          ) : (
+            <Mic className="w-3 h-3 shrink-0" />
+          )}
+          <span>{stats.micMuted ? 'Mudo' : 'Mic'}</span>
+        </button>
+      </div>
 
-      <div className="flex items-center gap-3.5 flex-1 mt-1.5 min-h-0">
-        {/* Left: 3 Precision SVG Radial Telemetry Rings (Apple Watch style, zero boxes) */}
-        <div className="flex items-center justify-between gap-2.5 pr-3.5 border-r border-white/[0.1] shrink-0">
-          <RadialGauge
-            pct={stats.cpuPct}
-            valueLabel={`${stats.cpuPct}%`}
-            code="CPU"
-            sub="Proceso"
-            stroke="#ffffff"
-          />
-          <RadialGauge
-            pct={stats.ramPct}
-            valueLabel={`${stats.ramPct}%`}
-            code="RAM"
-            sub={ramSub}
-            stroke="#a1a1aa"
-          />
-          <RadialGauge
-            pct={batPct !== null ? batPct : 100}
-            valueLabel={batPct !== null ? `${batPct}%` : 'AC'}
-            code="BAT"
-            sub={batSub}
-            stroke={batStroke}
-          />
+      {/* S1 · Monitor Apple: Open cardless telemetry directly on pure #000000 OLED */}
+      <div className="flex items-stretch gap-6 my-auto px-1">
+        {/* Left: Live CPU Telemetry Curve + real temp/cores */}
+        <div className="w-[48%] flex flex-col justify-between min-w-0">
+          <div className="flex items-baseline justify-between gap-2">
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-[24px] font-bold tracking-tight text-white tabular-nums leading-none">
+                {stats.cpuPct}%
+              </span>
+              <span className="text-[10.5px] font-medium text-white/45">CPU</span>
+            </div>
+            {cpuMeta && (
+              <span className="text-[10.5px] text-white/45 tabular-nums truncate">{cpuMeta}</span>
+            )}
+          </div>
+
+          <svg viewBox="0 0 186 56" className="w-full h-[56px] overflow-visible mt-2">
+            <defs>
+              <linearGradient id="auraCpuFade" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#ffffff" stopOpacity="0.16" />
+                <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
+              </linearGradient>
+            </defs>
+            <path d={curve.area} fill="url(#auraCpuFade)" />
+            <path
+              d={curve.line}
+              fill="none"
+              stroke="#ffffff"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
         </div>
 
-        {/* Right: Precision Machined Sliders + Monochrome Pills */}
-        <div className="flex-1 flex flex-col justify-between h-[88%] min-w-0">
-          <div className="space-y-3">
-            {/* Volume */}
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onToggleMute}
-                title={volume.muted ? 'Activar sonido' : 'Silenciar sonido'}
-                className="text-white/75 hover:text-white cursor-pointer shrink-0 transition outline-none"
-              >
-                {volume.muted || volume.level === 0 ? (
-                  <VolumeX className="w-3.5 h-3.5 text-rose-400" />
-                ) : (
-                  <Volume2 className="w-3.5 h-3.5" />
-                )}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={volVal}
-                onChange={(e) => onVolumeChange(Number(e.target.value))}
-                className="hw-slider flex-1"
-                style={{
-                  background: `linear-gradient(to right, #ffffff ${volVal}%, rgba(255,255,255,0.18) ${volVal}%)`,
-                }}
-              />
-              <span className="text-[10.5px] font-semibold text-white/80 tabular-nums w-7 text-right">
-                {volVal}%
-              </span>
+        {/* Right: Clean DynaKeys-style RAM & Battery telemetry bars */}
+        <div className="flex-1 flex flex-col justify-center gap-4 min-w-0">
+          {/* RAM */}
+          <div className="space-y-1.5">
+            <div className="flex items-baseline justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-white">RAM</span>
+              <span className="text-white/50 tabular-nums text-[10px] truncate">{ramDetail}</span>
             </div>
-
-            {/* Brightness */}
-            <div className="flex items-center gap-2">
-              <Sun className="w-3.5 h-3.5 text-white/75 shrink-0" />
-              <input
-                type="range"
-                min={5}
-                max={100}
-                value={brightness.level}
-                disabled={!brightness.available}
-                onChange={(e) => onBrightnessChange(Number(e.target.value))}
-                className="hw-slider flex-1 disabled:opacity-40"
-                style={{
-                  background: `linear-gradient(to right, #ffffff ${brightness.level}%, rgba(255,255,255,0.18) ${brightness.level}%)`,
-                }}
+            <div className="h-[6px] rounded-full bg-white/15 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-white transition-all duration-300"
+                style={{ width: `${Math.max(3, Math.min(100, stats.ramPct))}%` }}
               />
-              <span className="text-[10.5px] font-semibold text-white/80 tabular-nums w-7 text-right">
-                {brightness.available ? `${brightness.level}%` : 'N/D'}
-              </span>
             </div>
           </div>
 
-          {/* Quick Monochrome Controls */}
-          <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              disabled={!stats.micAvailable}
-              onClick={onToggleMic}
-              title={stats.micMuted ? 'Activar micrófono' : 'Silenciar micrófono'}
-              className={`flex items-center justify-center gap-1.5 h-[28px] rounded-full text-[10.5px] font-semibold cursor-pointer transition border outline-none disabled:opacity-40 disabled:cursor-not-allowed ${
-                stats.micMuted
-                  ? 'bg-rose-500/20 border-rose-500/45 text-rose-300 hover:bg-rose-500/30'
-                  : 'bg-white/[0.08] border-white/[0.08] text-white hover:bg-white/[0.15]'
-              }`}
-            >
-              {stats.micMuted ? (
-                <MicOff className="w-3 h-3 text-rose-400 shrink-0" />
-              ) : (
-                <Mic className="w-3 h-3 shrink-0" />
-              )}
-              <span className="truncate">{stats.micMuted ? 'Mudo' : 'Mic'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleDnd}
-              title={dndEnabled ? 'Desactivar silencio de avisos' : 'Silenciar avisos en la isla'}
-              className={`flex items-center justify-center gap-1.5 h-[28px] rounded-full text-[10.5px] font-semibold cursor-pointer transition border outline-none ${
-                dndEnabled
-                  ? 'bg-white text-black border-white hover:brightness-95'
-                  : 'bg-white/[0.08] border-white/[0.08] text-white/80 hover:bg-white/[0.15] hover:text-white'
-              }`}
-            >
-              <Moon className={`w-3 h-3 shrink-0 ${dndEnabled ? 'fill-black' : ''}`} />
-              <span className="truncate">Silencio</span>
-            </button>
+          {/* Battery / AC Power */}
+          <div className="space-y-1.5">
+            <div className="flex items-baseline justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-white inline-flex items-center gap-1">
+                <span>{batPct === null ? 'Energía' : 'Batería'}</span>
+                {stats.batteryCharging && (
+                  <Zap className="w-2.5 h-2.5 text-[#30d158] fill-[#30d158] shrink-0" />
+                )}
+              </span>
+              <span className="text-white/80 font-semibold tabular-nums text-[10.5px]">
+                {batPct !== null ? `${batPct}%` : 'Corriente'}
+              </span>
+            </div>
+            <div className="h-[6px] rounded-full bg-white/15 overflow-hidden">
+              <div
+                className="h-full rounded-full transition-all duration-300"
+                style={{
+                  width: `${batPct !== null ? Math.max(4, Math.min(100, batPct)) : 100}%`,
+                  background: batColor,
+                }}
+              />
+            </div>
           </div>
         </div>
       </div>

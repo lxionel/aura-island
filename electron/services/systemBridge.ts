@@ -108,6 +108,7 @@ export class SystemBridge {
   private artFetchSeq = 0;
   private mediaPollBusy = false;
   private stopped = false;
+  private linuxCpuTempPath: string | null | undefined = undefined;
 
   // Single-flight coalescing queues + echo suppression (ZERO subprocess pileup & ZERO slider bounce!)
   private volumeInFlight = false;
@@ -1509,6 +1510,68 @@ export class SystemBridge {
     return { muted: false, available: false };
   }
 
+  private discoverLinuxCpuTempPath(): string | null {
+    if (process.platform !== 'linux') return null;
+    try {
+      const hwmonRoot = '/sys/class/hwmon';
+      if (fs.existsSync(hwmonRoot)) {
+        const preferred = ['k10temp', 'coretemp', 'zenpower', 'cpu_thermal', 'soc_thermal', 'acpitz'];
+        const found: Array<{ prio: number; file: string }> = [];
+        for (const entry of fs.readdirSync(hwmonRoot)) {
+          const dir = path.join(hwmonRoot, entry);
+          const nameFile = path.join(dir, 'name');
+          const tempFile = path.join(dir, 'temp1_input');
+          if (!fs.existsSync(nameFile) || !fs.existsSync(tempFile)) continue;
+          const name = fs.readFileSync(nameFile, 'utf8').trim().toLowerCase();
+          const prio = preferred.findIndex((p) => name.includes(p));
+          if (prio >= 0) found.push({ prio, file: tempFile });
+        }
+        found.sort((a, b) => a.prio - b.prio);
+        if (found[0]) return found[0].file;
+      }
+    } catch {
+      // fallback to thermal_zone
+    }
+    try {
+      const tzRoot = '/sys/class/thermal';
+      if (fs.existsSync(tzRoot)) {
+        const preferred = ['x86_pkg_temp', 'k10temp', 'coretemp', 'tcpu', 'acpitz'];
+        const found: Array<{ prio: number; file: string }> = [];
+        for (const entry of fs.readdirSync(tzRoot)) {
+          if (!entry.startsWith('thermal_zone')) continue;
+          const dir = path.join(tzRoot, entry);
+          const typeFile = path.join(dir, 'type');
+          const tempFile = path.join(dir, 'temp');
+          if (!fs.existsSync(typeFile) || !fs.existsSync(tempFile)) continue;
+          const kind = fs.readFileSync(typeFile, 'utf8').trim().toLowerCase();
+          const prio = preferred.findIndex((p) => kind.includes(p));
+          if (prio >= 0) found.push({ prio, file: tempFile });
+        }
+        found.sort((a, b) => a.prio - b.prio);
+        if (found[0]) return found[0].file;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  private readLinuxCpuTempC(): number | null {
+    if (process.platform !== 'linux') return null;
+    if (this.linuxCpuTempPath === undefined) {
+      this.linuxCpuTempPath = this.discoverLinuxCpuTempPath();
+    }
+    if (!this.linuxCpuTempPath) return null;
+    try {
+      const raw = Number(fs.readFileSync(this.linuxCpuTempPath, 'utf8').trim());
+      if (!Number.isFinite(raw)) return null;
+      const c = raw > 200 ? Math.round(raw / 1000) : Math.round(raw);
+      return c >= 10 && c <= 125 ? c : null;
+    } catch {
+      return null;
+    }
+  }
+
   async getSystemStats(): Promise<SystemStats> {
     // 1. Real CPU percentage via tick delta
     const nowCpu = this.sampleCpuTotals();
@@ -1576,6 +1639,9 @@ export class SystemBridge {
 
     return {
       cpuPct,
+      cpuTempC: this.readLinuxCpuTempC(),
+      cpuCores: os.cpus().length || 1,
+      uptimeSec: Math.max(0, Math.floor(os.uptime())),
       ramPct,
       ramUsedGb,
       ramTotalGb,

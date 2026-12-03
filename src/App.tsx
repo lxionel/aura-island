@@ -139,6 +139,9 @@ export const App: React.FC = () => {
   const [brightness, setBrightness] = useState<BrightnessState>({ level: 70, available: true });
   const [systemStats, setSystemStats] = useState<SystemStats>({
     cpuPct: 0,
+    cpuTempC: null,
+    cpuCores: 0,
+    uptimeSec: 0,
     ramPct: 0,
     ramUsedGb: 0,
     ramTotalGb: 0,
@@ -147,6 +150,7 @@ export const App: React.FC = () => {
     micMuted: false,
     micAvailable: false,
   });
+  const [cpuHistory, setCpuHistory] = useState<number[]>([]);
   const [controlState, setControlState] = useState<ControlCenterState>({
     wifiEnabled: false,
     wifiAvailable: false,
@@ -737,11 +741,17 @@ export const App: React.FC = () => {
     let alive = true;
     const pull = () => {
       window.auraAPI?.getSystemStats().then((st) => {
-        if (alive && st) setSystemStats(st);
+        if (!alive || !st) return;
+        setSystemStats(st);
+        setCpuHistory((prev) => {
+          const val = Math.max(0, Math.min(100, st.cpuPct));
+          if (prev.length === 0) return Array(12).fill(val);
+          return [...prev.slice(-11), val];
+        });
       });
     };
     pull();
-    const id = window.setInterval(pull, 2000);
+    const id = window.setInterval(pull, 1400);
     return () => {
       alive = false;
       window.clearInterval(id);
@@ -867,17 +877,15 @@ export const App: React.FC = () => {
       ? 226
       : isQrShareActive
         ? 214
-        : page === 'system'
-          ? 200
+        : page === 'system' || page === 'control'
+          ? 192
           : page === 'notifications'
             ? 196
-            : page === 'control'
-              ? 192
-              : page === 'music'
-                ? 184
-                : page === 'todo'
-                  ? 186
-                  : 178;
+            : page === 'music'
+              ? 184
+              : page === 'todo'
+                ? 186
+                : 178;
 
   // Dynamic closed width for live lyrics bar (exact even integer for 0px symmetry!)
   const closedLyricsBaseW =
@@ -1632,21 +1640,8 @@ export const App: React.FC = () => {
               {page === 'system' && (
                 <SystemPage
                   stats={systemStats}
-                  volume={volume}
-                  brightness={brightness}
-                  dndEnabled={!settings.showHudPopups}
-                  unreadCount={unreadCount}
-                  dateLabel={dateLabel}
-                  timeLabel={timeLabel}
-                  showDateAndTime={settings.showDateAndTime}
-                  playing={media.status === 'Playing'}
-                  onVolumeChange={handleVolumeChange}
-                  onToggleMute={handleToggleMute}
-                  onBrightnessChange={handleBrightnessChange}
+                  cpuHistory={cpuHistory}
                   onToggleMic={handleToggleMic}
-                  onToggleDnd={() =>
-                    window.auraAPI?.saveSettings({ showHudPopups: !settings.showHudPopups })
-                  }
                 />
               )}
 

@@ -29,6 +29,7 @@ import {
   type AuraSettings,
   type BrightnessState,
   type DesktopNotification,
+  type IslandShape,
   type NotchPage,
   type NotchScale,
   type UpdateState,
@@ -427,6 +428,57 @@ export const SettingsWindowApp: React.FC = () => {
                       Isla dinámica
                     </div>
                     <div className="rounded-xl bg-white/[0.04] border border-white/[0.06] divide-y divide-white/[0.06]">
+                      <div className="px-4 py-3">
+                        <div className="text-[13px] font-medium text-white">Forma de la isla</div>
+                        <div className="text-[11px] text-white/45 mt-0.5 mb-2.5">
+                          Elige entre notch pegado al borde superior o píldora circular flotante
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          {(
+                            [
+                              {
+                                val: 'notch' as IslandShape,
+                                title: 'Notch clásico',
+                                sub: 'Pegado arriba',
+                              },
+                              {
+                                val: 'pill' as IslandShape,
+                                title: 'Píldora circular',
+                                sub: 'Flotante redondeada',
+                              },
+                            ]
+                          ).map((item) => {
+                            const active = (settings.islandShape || 'notch') === item.val;
+                            return (
+                              <button
+                                key={item.val}
+                                type="button"
+                                onClick={() => updateSetting({ islandShape: item.val })}
+                                className={`flex flex-col items-center gap-2 p-2.5 rounded-xl border text-center cursor-pointer transition ${
+                                  active
+                                    ? 'bg-white/[0.12] border-white/30 text-white'
+                                    : 'bg-black/30 border-white/[0.06] text-white/55 hover:text-white/85 hover:border-white/15'
+                                }`}
+                              >
+                                <div className="w-full h-9 rounded-lg bg-white/[0.06] relative flex justify-center overflow-hidden">
+                                  {item.val === 'notch' ? (
+                                    <div className="w-16 h-4 bg-black rounded-b-lg" />
+                                  ) : (
+                                    <div className="w-16 h-4 bg-black rounded-full mt-1.5 border border-white/15" />
+                                  )}
+                                </div>
+                                <div>
+                                  <div className="text-[11.5px] font-semibold leading-tight">
+                                    {item.title}
+                                  </div>
+                                  <div className="text-[10px] text-white/45 mt-0.5">{item.sub}</div>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
                       <div className="px-4 py-3">
                         <div className="text-[13px] font-medium text-white">Tamaño</div>
                         <div className="text-[11px] text-white/45 mt-0.5 mb-2.5">

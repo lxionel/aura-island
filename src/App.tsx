@@ -53,6 +53,7 @@ import { TodoPage } from './components/TodoPage';
 
 const DEFAULT_SETTINGS: AuraSettings = {
   size: 'auto',
+  islandShape: 'notch',
   minimalNotch: false,
   mascotEyes: false,
   showDateAndTime: true,
@@ -855,20 +856,26 @@ export const App: React.FC = () => {
         ? 444
         : page === 'calendar'
           ? 436
-          : page === 'notifications' || page === 'todo'
-            ? 424
-            : 408;
+          : page === 'music'
+            ? 432
+            : page === 'notifications' || page === 'todo'
+              ? 424
+              : 408;
   const expandedH = isSplitLyricsActive
-    ? 162
+    ? 166
     : page === 'calendar'
       ? 226
       : isQrShareActive
         ? 214
-        : page === 'system' || page === 'control'
+        : page === 'system'
           ? 200
-          : page === 'notifications' || page === 'todo'
-            ? 186
-            : 178;
+          : page === 'control'
+            ? 192
+            : page === 'music'
+              ? 184
+              : page === 'notifications' || page === 'todo'
+                ? 186
+                : 178;
 
   // Dynamic closed width for live lyrics bar (exact even integer for 0px symmetry!)
   const closedLyricsBaseW =
@@ -919,8 +926,11 @@ export const App: React.FC = () => {
   const orbRightRef = useRef<HTMLDivElement | null>(null);
   const beatRimRef = useRef<HTMLDivElement | null>(null);
   const audioTargetRef = useRef({ level: 0, beat: 0, lastTs: 0 });
+  const isMusicGlowActive = page === 'music' && media.active;
+  const isPillShape = settings.islandShape === 'pill';
   const isHudVisibleRef = useRef(isHudVisible);
-  const isSplitLyricsRef = useRef(isSplitLyricsActive);
+  const isMusicGlowRef = useRef(isMusicGlowActive);
+  const isPillShapeRef = useRef(isPillShape);
   const hasClosedLyricsRef = useRef(hasClosedLyricsBar);
   const expandedWRef = useRef(expandedW);
   const closedW = hasClosedLyricsBar
@@ -931,7 +941,8 @@ export const App: React.FC = () => {
   const closedWRef = useRef(closedW);
 
   isHudVisibleRef.current = isHudVisible;
-  isSplitLyricsRef.current = isSplitLyricsActive;
+  isMusicGlowRef.current = isMusicGlowActive;
+  isPillShapeRef.current = isPillShape;
   hasClosedLyricsRef.current = hasClosedLyricsBar;
   expandedWRef.current = expandedW;
   closedWRef.current = closedW;
@@ -965,16 +976,21 @@ export const App: React.FC = () => {
 
     const heightT = Math.max(0, Math.min(1.12, (intH - 32) / 146));
     const clampedT = Math.max(0, Math.min(1, heightT));
-    const radius = Math.round(14 + 10 * clampedT);
+    const pill = isPillShapeRef.current;
+    const radius = pill
+      ? Math.round((intH / 2) * (1 - clampedT) + 28 * clampedT)
+      : Math.round(14 + 10 * clampedT);
+    const borderRadStr = pill ? `${radius}px` : `0 0 ${radius}px ${radius}px`;
 
     if (notchElRef.current) {
+      notchElRef.current.style.top = pill ? '8px' : '0px';
       notchElRef.current.style.left = `${leftPx}px`;
       notchElRef.current.style.width = `${evenW}px`;
       notchElRef.current.style.height = `${intH}px`;
-      notchElRef.current.style.borderRadius = `0 0 ${radius}px ${radius}px`;
+      notchElRef.current.style.borderRadius = borderRadStr;
     }
     if (clipElRef.current) {
-      clipElRef.current.style.borderRadius = `0 0 ${radius}px ${radius}px`;
+      clipElRef.current.style.borderRadius = borderRadStr;
     }
 
     const p = Math.max(0, Math.min(1.1, s.open));
@@ -1011,7 +1027,7 @@ export const App: React.FC = () => {
     }
 
     if (glowLayerRef.current) {
-      const glowOp = isSplitLyricsRef.current
+      const glowOp = isMusicGlowRef.current
         ? Math.max(hasClosedLyricsRef.current ? 1 : 0, smoothstep(0.18, 0.86, p))
         : hasClosedLyricsRef.current
           ? 1 - smoothstep(0.1, 0.45, p)
@@ -1020,10 +1036,10 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Re-paint visibility flags immediately when HUD, lyrics, or pomodoro mode toggles without killing RAF!
+  // Re-paint visibility flags immediately when HUD, lyrics, shape, or pomodoro mode toggles without killing RAF!
   useEffect(() => {
     applySpringDom();
-  }, [isHudVisible, isSplitLyricsActive, hasClosedLyricsBar, hasClosedPomoBar, applySpringDom]);
+  }, [isHudVisible, isMusicGlowActive, isPillShape, hasClosedLyricsBar, hasClosedPomoBar, applySpringDom]);
 
   useEffect(() => {
     const s = springRef.current;
@@ -1135,7 +1151,7 @@ export const App: React.FC = () => {
   const beatActive =
     media.active &&
     media.status === 'Playing' &&
-    ((expanded && isSplitLyricsActive) || (!expanded && hasClosedLyricsBar));
+    ((expanded && isMusicGlowActive) || (!expanded && hasClosedLyricsBar));
   useEffect(() => {
     window.auraAPI?.setAudioMeterActive?.(beatActive);
     return () => {
@@ -1389,7 +1405,7 @@ export const App: React.FC = () => {
         onClick={() => {
           if (!expanded) window.auraAPI?.requestExpand(true, true);
         }}
-        className={`nusa-notch ${!expanded && !isHudVisible ? 'is-closed' : ''}`}
+        className={`nusa-notch ${!expanded && !isHudVisible ? 'is-closed' : ''} ${isPillShape ? 'is-pill' : ''}`}
         style={{
           transform: scaleFactor !== 1 ? `scale(${scaleFactor})` : undefined,
           transformOrigin: 'top center',
@@ -1497,6 +1513,7 @@ export const App: React.FC = () => {
                 {page === 'music' && (
                 <MusicPage
                   media={media}
+                  expanded={expanded}
                   positionSec={positionSec}
                   lyrics={lyrics}
                   lyricsLoading={lyricsLoading}
@@ -1632,12 +1649,17 @@ export const App: React.FC = () => {
               {page === 'control' && (
                 <ControlPage
                   control={controlState}
+                  volume={volume}
+                  brightness={brightness}
                   dndEnabled={!settings.showHudPopups}
                   unreadCount={unreadCount}
                   dateLabel={dateLabel}
                   timeLabel={timeLabel}
                   showDateAndTime={settings.showDateAndTime}
                   playing={media.status === 'Playing'}
+                  onVolumeChange={handleVolumeChange}
+                  onToggleMute={handleToggleMute}
+                  onBrightnessChange={handleBrightnessChange}
                   onToggleWifi={async () => {
                     const next = await window.auraAPI?.toggleWifi();
                     if (next) setControlState(next);

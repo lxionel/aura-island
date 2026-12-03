@@ -62,6 +62,7 @@ export interface AudioLevel {
 }
 
 export type NotchScale = 'auto' | '100' | '115' | '130';
+export type IslandShape = 'notch' | 'pill';
 
 export interface MediaInfo {
   active: boolean;
@@ -177,6 +178,7 @@ export interface CalendarEvent {
 
 export interface AuraSettings {
   size: NotchScale;
+  islandShape: IslandShape;
   minimalNotch: boolean;
   mascotEyes: boolean;
   showDateAndTime: boolean;

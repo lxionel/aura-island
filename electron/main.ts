@@ -117,6 +117,7 @@ const DEFAULT_ENABLED_PAGES: NotchPage[] = [
 
 const DEFAULT_SETTINGS: AuraSettings = {
   size: 'auto',
+  islandShape: 'notch',
   minimalNotch: true,
   mascotEyes: false,
   showDateAndTime: true,
@@ -356,6 +357,7 @@ function loadSettingsFromDisk(): { settings: AuraSettings; isFirstRun: boolean }
     const migratedPages = migrateEnabledPages(parsed.enabledPages, parsed.knownPages);
     const next: AuraSettings = {
       ...merged,
+      islandShape: merged.islandShape === 'pill' ? 'pill' : 'notch',
       demoMode: false,
       enabledPages: migratedPages,
       knownPages: [...ALL_NOTCH_PAGES],
@@ -673,8 +675,13 @@ function setLinuxInputRegion(x: number, y: number, width: number, height: number
   }
 }
 
+function getPillTopOffset(): number {
+  return settings.islandShape === 'pill' ? 8 : 0;
+}
+
 function syncInputRegion() {
   if (process.platform !== 'linux') return;
+  const topOff = getPillTopOffset();
   if (isExpanded || shrinkTimer !== null) {
     // Keep full interactive region open while expanded AND while smoothly shrinking
     // so re-entering mid-animation reverses immediately!
@@ -682,11 +689,11 @@ function syncInputRegion() {
   } else if (isHudActive) {
     const w = 340;
     const x = Math.round((FIXED_WIN.width - w) / 2);
-    setLinuxInputRegion(x, 0, w, 66);
+    setLinuxInputRegion(x, 0, w, 66 + topOff);
   } else {
-    // Tight input region around the closed 168x32 notch — everything else is 100% click-through!
+    // Tight input region around the closed notch/pill — everything else is 100% click-through!
     const w = Math.max(176, closedNotchW + 12);
-    const h = Math.max(36, closedNotchH + 4);
+    const h = Math.max(36, closedNotchH + 4 + topOff);
     const x = Math.round((FIXED_WIN.width - w) / 2);
     setLinuxInputRegion(x, 0, w, h);
   }
@@ -807,7 +814,7 @@ function runCursorHoverTick() {
         const checkW = shrinkTimer !== null ? Math.max(closedNotchW, liveNotchW) : closedNotchW;
         const checkH = shrinkTimer !== null ? Math.max(closedNotchH, liveNotchH) : closedNotchH;
         const halfW = checkW / 2 + 6;
-        const hitH = checkH + 4;
+        const hitH = checkH + 4 + getPillTopOffset();
 
         const insideVisualCoords =
           pt.x >= centerX - halfW &&
@@ -841,7 +848,7 @@ function runCursorHoverTick() {
       const effectiveH =
         now < heightShrinkGraceUntil ? Math.max(expandedNotchH, prevExpandedH) : expandedNotchH;
       const halfW = effectiveW / 2 + 6;
-      const hitH = effectiveH + 6;
+      const hitH = effectiveH + 6 + getPillTopOffset();
       const insideExpandedCoords =
         pt.x >= centerX - halfW &&
         pt.x <= centerX + halfW &&
@@ -1200,10 +1207,14 @@ function registerIpc() {
     const merged = { ...settings, ...patch };
     settings = {
       ...merged,
+      islandShape: merged.islandShape === 'pill' ? 'pill' : 'notch',
       enabledPages: sanitizeEnabledPages(merged.enabledPages),
       knownPages: [...ALL_NOTCH_PAGES],
     };
     saveSettingsToDisk(settings);
+    if (patch.islandShape !== undefined && !isExpanded && process.platform === 'linux') {
+      syncInputRegion();
+    }
     if (patch.enabledPages && tray) {
       tray.setContextMenu(buildTrayMenu());
     }

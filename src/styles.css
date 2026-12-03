@@ -24,13 +24,17 @@
   left: 0;
   background: #000000;
   border-radius: 0 0 24px 24px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.58);
+  box-shadow: none;
   transform-origin: top center;
-  transition: box-shadow 0.35s ease;
 }
 
 .nusa-notch.is-closed {
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  box-shadow: none;
+}
+
+.nusa-notch.is-pill::before,
+.nusa-notch.is-pill::after {
+  display: none;
 }
 
 /* Static GPU-cached concave bezel ears (zero per-frame gradient re-rasterization!) */
@@ -404,6 +408,45 @@ input[type='range'].hw-slider:hover::-webkit-slider-thumb {
 .nusa-notch.is-closed .ns-beam-3,
 .nusa-notch.is-closed .ns-halo-1,
 .nusa-notch.is-closed .ns-halo-2,
-.nusa-notch.is-closed .ns-doc-float {
+.nusa-notch.is-closed .ns-doc-float,
+.nusa-notch.is-closed .vinyl-spin {
   animation: none !important;
+}
+
+/* Smooth GPU vinyl rotation for Music Vinilo A */
+@keyframes vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.vinyl-spin {
+  animation: vinyl-spin 16s linear infinite;
+  will-change: transform;
+}
+
+.vinyl-paused {
+  animation-play-state: paused;
+}
+
+/* DynamicLake DynaKeys style thumb-free, border-free pill track for Control E1 */
+.dk-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.dk-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #ffffff;
+  pointer-events: none;
+  transition: width 60ms linear;
 }
